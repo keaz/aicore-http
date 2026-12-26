@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (not released)
+## 0.1.0 (2026-12-26)
 
 - Messages: `Request`, `Response`, `Headers`, query and percent encoding.
 - A server for HTTP/1.1 and HTTP/1.0 with limits and timeouts: `serve`, `serve_exchanges`, `serve_connection`, and the same with TLS.
