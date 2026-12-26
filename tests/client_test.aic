@@ -1,0 +1,257 @@
+//! The client against the server of the package, and against answers that are wrong.
+import http;
+import http.client;
+import http.server;
+import std.bytes;
+import std.concurrent;
+import std.io;
+import std.net;
+import std.option;
+import std.result;
+import std.string;
+import std.testing;
+import std.vec;
+import tests.support;
+
+fn quick() -> ClientConfig {
+    let mut config = client.default_config();
+    config.connect_ms = 1000;
+    config.answer_ms = 500;
+    config.write_ms = 1000;
+    config
+}
+
+fn echo(request: Request) -> Response {
+    if request.path == "/large" {
+        return http.data(200, "text/plain", bytes.from_string(string.repeat("a", 300000)));
+    };
+    if request.path == "/none" {
+        return http.empty(204);
+    };
+    let answer = http.text(
+        200,
+        f"{request.method} {request.path} {request.query} {request.headers.get("host").unwrap_or("-")} {request.headers.get("x").unwrap_or("-")} {request.text().unwrap_or("?")}",
+    );
+    if request.path == "/close" {
+        answer.with_header("connection", "close")
+    } else {
+        answer
+    }
+}
+
+#[test]
+fn one_connection_sends_many_requests() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), echo);
+    let Ok(opened) = client.connect(f"http://{running.address}/not/used", quick()) else {
+        testing.fail("no connection");
+        return;
+    };
+    let mut connection = opened;
+    let get = connection.send(http.request("GET", "/a?b=c").with_header("x", "y"));
+    testing.assert(
+        get.and_then(|it: Response| it.text()) == Ok(f"GET /a b=c {running.address} y "),
+    );
+    let body = bytes.from_string("text");
+    let post = connection.send(
+        http.request("POST", "/p").with_body("text/plain", body).with_header("host", "own"),
+    );
+    testing.assert(post.and_then(|it: Response| it.text()) == Ok("POST /p  own - text"));
+    // An answer without a body has a length in its head.
+    let Ok(head) = connection.send(http.request("HEAD", "/a")) else {
+        testing.fail("HEAD");
+        return;
+    };
+    testing.assert(bytes.is_empty(head.body));
+    testing.assert(head.headers.get("content-length").is_some());
+    let Ok(none) = connection.send(http.request("DELETE", "/none")) else {
+        testing.fail("DELETE");
+        return;
+    };
+    testing.assert_eq(none.status, 204);
+    let Ok(large) = connection.send(http.request("GET", "/large")) else {
+        testing.fail("large");
+        return;
+    };
+    testing.assert_eq(bytes.byte_len(large.body), 300000);
+    testing.assert(connection.is_open());
+    let Ok(last) = connection.send(http.request("GET", "/close")) else {
+        testing.fail("close");
+        return;
+    };
+    testing.assert_eq(last.status, 200);
+    testing.assert(!connection.is_open());
+    testing.assert(connection.send(http.request("GET", "/a")) == Err(ConnectionClosed()));
+    let once = client.get(f"http://{running.address}/once?x=1", quick());
+    testing.assert(
+        once.and_then(|it: Response| it.text()) == Ok(f"GET /once x=1 {running.address} - "),
+    );
+    testing.assert(running.end());
+}
+
+/// Answers one client with a text, and ends the connection.
+fn answered(text: String, request: Request) -> Result[Response, HttpError]
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let Ok(listener) = net.tcp_listen("127.0.0.1:0") else {
+        panic("no listener");
+    };
+    let address = net.tcp_local_addr(listener).unwrap_or("");
+    let Ok(server) = try_spawn(|| -> () {
+        if let Ok(stream) = net.tcp_accept(listener, 2000) {
+            let _ = net.tcp_recv(stream, 65536, 2000);
+            let _ = net.tcp_send(stream, bytes.from_string(text));
+        };
+    }) else {
+        panic("no task");
+    };
+    let result = match client.connect(f"http://{address}", quick()) {
+        Ok(opened) => {
+            let mut connection = opened;
+            connection.send(request)
+        },
+        Err(error) => Err(error),
+    };
+    let _ = join_value(server);
+    result
+}
+
+fn body_for(text: String) -> String
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    match answered(text, http.request("GET", "/")) {
+        Ok(response) => response.text().unwrap_or("?"),
+        Err(error) => f"error {error}",
+    }
+}
+
+#[test]
+fn each_form_of_a_body_is_read() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let ok = "HTTP/1.1 200 OK\r\n";
+    testing.assert_eq(body_for(f"{ok}content-length: 3\r\n\r\nabc"), "abc");
+    testing.assert_eq(body_for(f"{ok}content-length: 3\r\n\r\nabcdef"), "abc");
+    testing.assert_eq(
+        body_for(f"{ok}transfer-encoding: chunked\r\n\r\n3\r\nabc\r\n1\r\nd\r\n0\r\n\r\n"),
+        "abcd",
+    );
+    testing.assert_eq(body_for(f"{ok}\r\nuntil the end"), "until the end");
+    testing.assert_eq(body_for("HTTP/1.0 200\r\n\r\nold"), "old");
+    testing.assert_eq(
+        body_for(
+            f"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nlink: a\r\n\r\n{ok}content-length: 1\r\n\r\na",
+        ),
+        "a",
+    );
+    testing.assert_eq(body_for("HTTP/1.1 304 Not Modified\r\ncontent-length: 10\r\n\r\n"), "");
+}
+
+#[test]
+fn a_wrong_answer_is_an_error() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let ok = "HTTP/1.1 200 OK\r\n";
+    let get = http.request("GET", "/");
+    for text in [
+        "hello\r\n\r\n",
+        "HTTP/1.1 2x0 OK\r\n\r\n",
+        "HTTP/1.1 099 OK\r\n\r\n",
+        "HTTP/1.1 2000 OK\r\n\r\n",
+        "HTTP/1.1 200 OK\ncontent-length: 0\n\n",
+        "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+        f"{ok}content-length: 3\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+        f"{ok}content-length: 3\r\ncontent-length: 4\r\n\r\nabcd",
+        f"{ok}transfer-encoding: chunked\r\n\r\nx\r\n",
+        f"{ok}x y: 1\r\n\r\n",
+    ] {
+        let is_refused = match answered(text, get) {
+            Err(InvalidMessage(_)) => true,
+            _ => false,
+        };
+        testing.assert_msg(is_refused, text);
+    };
+    testing.assert(answered("HTTP/2.0 200 OK\r\n\r\n", get) == Err(UnsupportedVersion()));
+    testing.assert(
+        answered(f"{ok}transfer-encoding: gzip\r\n\r\n", get) == Err(UnsupportedEncoding()),
+    );
+    testing.assert(answered(f"{ok}content-length: 9999999\r\n\r\n", get) == Err(BodyTooLarge()));
+    testing.assert(answered(f"{ok}\r\n{string.repeat("a", 1100000)}", get) == Err(BodyTooLarge()));
+    testing.assert(answered(f"{ok}content-length: 5\r\n\r\nabc", get) == Err(ConnectionClosed()));
+    testing.assert(answered("", get) == Err(ConnectionClosed()));
+}
+
+#[test]
+fn a_silent_server_is_a_timeout() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let Ok(listener) = net.tcp_listen("127.0.0.1:0") else {
+        testing.fail("no listener");
+        return;
+    };
+    let address = net.tcp_local_addr(listener).unwrap_or("");
+    testing.assert(client.get(f"http://{address}/", quick()) == Err(Timeout()));
+}
+
+#[test]
+fn a_request_that_could_become_two_is_not_sent() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), echo);
+    let Ok(opened) = client.connect(f"http://{running.address}", quick()) else {
+        testing.fail("no connection");
+        return;
+    };
+    let mut connection = opened;
+    let get = http.request("GET", "/");
+    for bad in [
+        http.request("GET", "/a b"),
+        http.request("GET", "/a\r\nx: y"),
+        http.request("GET", "/\u{e9}"),
+        http.request("GET", "/a#b"),
+        http.request("GET", "a"),
+        http.request("GET", ""),
+        http.request("G T", "/"),
+        http.request("", "/"),
+        get.with_header("x", "a\r\ny: b"),
+        get.with_header("x", "a\nb"),
+        get.with_header("x\r\ny", "a"),
+        get.with_header("", "a"),
+        get.with_header("content-length", "5"),
+        get.with_header("Transfer-Encoding", "chunked"),
+    ] {
+        let is_refused = match connection.send(bad) {
+            Err(InvalidMessage(_)) => true,
+            _ => false,
+        };
+        testing.assert_msg(is_refused, f"{bad.method} {bad.path}");
+    };
+    // Nothing went out, so the connection still works.
+    testing.assert(connection.is_open());
+    testing.assert(connection.send(get).is_ok());
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_wrong_url_is_an_error() -> () effects { net, panic, time } capabilities { net, time } {
+    for address in ["", "127.0.0.1", "https://127.0.0.1:1/", "ftp://127.0.0.1/", "http://"] {
+        let is_refused = match client.get(address, quick()) {
+            Err(InvalidMessage(_)) => true,
+            _ => false,
+        };
+        testing.assert_msg(is_refused, address);
+    };
+    let is_refused = match client.get("http://127.0.0.1:1/", quick()) {
+        Err(System(_)) => true,
+        _ => false,
+    };
+    testing.assert(is_refused);
+}

@@ -1,0 +1,260 @@
+//! What the server accepts and refuses. Each case is the bytes of a client and the statuses
+//! of the answers.
+import http;
+import http.server;
+import std.bytes;
+import std.net;
+import std.result;
+import std.string;
+import std.testing;
+import std.vec;
+import tests.support;
+
+fn echo(request: Request) -> Response {
+    http.text(
+        200,
+        f"{request.method} {request.path} {request.query} {request.headers.get("x").unwrap_or("-")} {request.headers.get("host").unwrap_or("-")} [{request.text().unwrap_or("?")}]",
+    )
+}
+
+/// Sends each text to a server and compares the statuses.
+fn check(config: ServerConfig, cases: Vec[(String, String)]) -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(config, echo);
+    for item in cases {
+        let answer = support.talk(running.address, item.1);
+        testing.assert_eq_msg(support.statuses(answer), item.0, item.1);
+        if item.0 != "200" && !answer.is_empty() {
+            testing.assert_msg(string.contains(answer, "connection: close\r\n"), item.1);
+        };
+    };
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_request_arrives_as_it_was_sent() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), echo);
+    let get = support.talk(
+        running.address,
+        "GET /a%20b/c?d=e&f HTTP/1.1\r\nHost: h:1\r\nX: \t one two \t\r\n\r\n",
+    );
+    testing.assert_eq(support.body_of(get), "GET /a%20b/c d=e&f one two h:1 []");
+    let post = support.talk(
+        running.address,
+        "POST /p HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nh\u{e9}y!",
+    );
+    testing.assert_eq(support.body_of(post), "POST /p  - h [h\u{e9}y!]");
+    let empty = support.talk(running.address, "GET / HTTP/1.1\r\nhost:\r\nx:\r\n\r\n");
+    testing.assert_eq(support.body_of(empty), "GET /    []");
+    let absolute = support.talk(
+        running.address,
+        "GET http://real:80/x?y HTTP/1.1\r\nhost: other\r\n\r\n",
+    );
+    testing.assert_eq(support.body_of(absolute), "GET /x y - real:80 []");
+    let star = support.talk(running.address, "OPTIONS * HTTP/1.1\r\nhost: h\r\n\r\n");
+    testing.assert_eq(support.body_of(star), "OPTIONS *  - h []");
+    let own = support.talk(running.address, "BREW /pot HTTP/1.1\r\nhost: h\r\n\r\n");
+    testing.assert_eq(support.body_of(own), "BREW /pot  - h []");
+    testing.assert(running.end());
+}
+
+#[test]
+fn the_length_of_a_body_has_one_meaning() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let head = "POST / HTTP/1.1\r\nhost: h\r\n";
+    check(
+        support.quick_config(),
+        [
+            ("400", f"{head}content-length: 3\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"),
+            ("400", f"{head}transfer-encoding: chunked\r\ncontent-length: 3\r\n\r\n0\r\n\r\n"),
+            ("400", f"{head}content-length: 3\r\ncontent-length: 4\r\n\r\nabcd"),
+            ("400", f"{head}content-length: 3\r\nContent-Length: 3\r\n\r\nabc"),
+            ("400", f"{head}content-length: 3, 3\r\n\r\nabc"),
+            ("400", f"{head}content-length: +3\r\n\r\nabc"),
+            ("400", f"{head}content-length: -3\r\n\r\nabc"),
+            ("400", f"{head}content-length: 0x3\r\n\r\nabc"),
+            ("400", f"{head}content-length: 3 3\r\n\r\nabc"),
+            ("400", f"{head}content-length:\r\n\r\n"),
+            ("400", f"{head}content-length: abc\r\n\r\n"),
+            ("400", f"{head}content-length: 99999999999999999999\r\n\r\n"),
+            ("413", f"{head}content-length: 999999999999999999\r\n\r\n"),
+            ("501", f"{head}transfer-encoding: gzip, chunked\r\n\r\n0\r\n\r\n"),
+            ("501", f"{head}transfer-encoding: identity\r\n\r\n"),
+            ("501", f"{head}transfer-encoding: chunked, chunked\r\n\r\n0\r\n\r\n"),
+            ("501", f"{head}transfer-encoding: xchunked\r\n\r\n0\r\n\r\n"),
+            (
+                "400",
+                f"{head}transfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+            ),
+            ("400", "POST / HTTP/1.0\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"),
+            ("200", f"{head}content-length: 003\r\n\r\nabc"),
+            ("200", f"{head}Transfer-Encoding: Chunked\r\n\r\n0\r\n\r\n"),
+        ],
+    );
+}
+
+#[test]
+fn a_head_has_one_meaning() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    check(
+        support.quick_config(),
+        [
+            // Ends of lines and control characters.
+            ("400", "GET / HTTP/1.1\nhost: h\n\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: h\r\nx: a\ny: b\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: h\r\nx: a\ry: b\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: h\r\nx: a\0b\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: h\r\nx: a\u{7f}\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: h\r\n\r\r\n\r\n"),
+            // Names of headers.
+            ("400", "GET / HTTP/1.1\r\nhost: h\r\nx : a\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: h\r\n: a\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: h\r\nx\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: h\r\nx(: a\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: h\r\nx: a\r\n b\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\n x: a\r\nhost: h\r\n\r\n"),
+            // The host.
+            ("400", "GET / HTTP/1.1\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: a b\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: a/b\r\n\r\n"),
+            ("400", "GET / HTTP/1.1\r\nhost: me@a\r\n\r\n"),
+            ("400", "GET / HTTP/1.0\r\nhost: a\r\nhost: a\r\n\r\n"),
+            ("200", "GET / HTTP/1.0\r\n\r\n"),
+            ("200", "GET / HTTP/1.1\r\nhost: [::1]:80\r\n\r\n"),
+            // The first line.
+            ("400", "G(T / HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", " GET / HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "GET  / HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "GET / HTTP/1.1 \r\nhost: h\r\n\r\n"),
+            ("400", "GET /a b HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "GET\t/ HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "GET /a#b HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "GET /\u{e9} HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "GET a HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "GET * HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "GET ftp://a/ HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "GET http:///a HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "GET http://a@b/ HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("400", "CONNECT a:443 HTTP/1.1\r\nhost: a:443\r\n\r\n"),
+            ("400", "GET /\r\n\r\n"),
+            ("400", "GET / http/1.1\r\nhost: h\r\n\r\n"),
+            ("505", "GET / HTTP/2.0\r\nhost: h\r\n\r\n"),
+            ("505", "GET / HTTP/1.2\r\nhost: h\r\n\r\n"),
+            ("400", "GET / HTTP/1.10\r\nhost: h\r\n\r\n"),
+            ("417", "GET / HTTP/1.1\r\nhost: h\r\nexpect: magic\r\n\r\n"),
+        ],
+    );
+}
+
+#[test]
+fn a_header_is_utf8() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), echo);
+    let good = support.talk(running.address, "GET / HTTP/1.1\r\nhost: h\r\nx: \u{e9}\r\n\r\n");
+    testing.assert_eq(support.body_of(good), "GET /  \u{e9} h []");
+    // The first byte of a character with two bytes, alone.
+    let half = bytes.byte_substring("\u{e9}", 0, 1);
+    let bad = support.talk(running.address, f"GET / HTTP/1.1\r\nhost: h\r\nx: {half}\r\n\r\n");
+    testing.assert_eq(support.statuses(bad), "400");
+    testing.assert(running.end());
+}
+
+#[test]
+fn chunks_become_one_body() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), echo);
+    let head = "POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n";
+    let plain = support.talk(
+        running.address,
+        f"{head}4\r\nWiki\r\n5;name=value\r\npedia\r\n0\r\nx: trailer\r\n\r\n",
+    );
+    testing.assert_eq(support.body_of(plain), "POST /  - h [Wikipedia]");
+    let long = support.talk(
+        running.address,
+        f"{head}00A \r\n0123456789\r\n0\r\n\r\nGET /next HTTP/1.1\r\nhost: h\r\n\r\n",
+    );
+    testing.assert_eq(support.statuses(long), "200 200");
+    testing.assert(string.contains(long, "[0123456789]"));
+    testing.assert(string.contains(long, "GET /next"));
+    testing.assert(running.end());
+}
+
+#[test]
+fn wrong_chunks_end_the_connection() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let head = "POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n";
+    let mut config = support.quick_config();
+    config.limits.body_bytes = 100;
+    config.limits.head_bytes = 200;
+    check(
+        config,
+        [
+            ("400", f"{head}Z\r\nabc\r\n0\r\n\r\n"),
+            ("400", f"{head}\r\nabc\r\n0\r\n\r\n"),
+            ("400", f"{head}-3\r\nabc\r\n0\r\n\r\n"),
+            ("400", f"{head}+3\r\nabc\r\n0\r\n\r\n"),
+            ("400", f"{head}0x3\r\nabc\r\n0\r\n\r\n"),
+            ("400", f"{head} 3\r\nabc\r\n0\r\n\r\n"),
+            ("400", f"{head}3 3\r\nabc\r\n0\r\n\r\n"),
+            ("400", f"{head}3\nabc\r\n0\r\n\r\n"),
+            ("400", f"{head}3\r\nabcd\r\n0\r\n\r\n"),
+            ("400", f"{head}3\r\nabc0\r\n\r\n"),
+            ("400", f"{head}3\r\nabc\n0\r\n\r\n"),
+            ("400", f"{head}ffffffffffffffff\r\nabc\r\n0\r\n\r\n"),
+            ("413", f"{head}fffffffffffffff\r\nabc\r\n0\r\n\r\n"),
+            (
+                "413",
+                f"{head}32\r\n{string.repeat("a", 50)}\r\n33\r\n{string.repeat("a", 51)}\r\n0\r\n\r\n",
+            ),
+            (
+                "200",
+                f"{head}32\r\n{string.repeat("a", 50)}\r\n32\r\n{string.repeat("a", 50)}\r\n0\r\n\r\n",
+            ),
+            ("400", f"{head}3;{string.repeat("a", 2000)}\r\nabc\r\n0\r\n\r\n"),
+            ("431", f"{head}0\r\nx: {string.repeat("a", 300)}\r\n\r\n"),
+            ("", f"{head}3\r\nab"),
+            ("", f"{head}3\r\nabc\r\n"),
+        ],
+    );
+}
+
+#[test]
+fn each_limit_has_its_status() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let mut config = support.quick_config();
+    config.limits = Limits {line_bytes: 100, head_bytes: 200, header_count: 5, body_bytes: 10};
+    let long = string.repeat("a", 100);
+    check(
+        config,
+        [
+            ("414", f"GET /{long} HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("414", string.repeat("a", 5000)),
+            ("200", f"GET /{string.repeat("a", 86)} HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("414", f"GET /{string.repeat("a", 87)} HTTP/1.1\r\nhost: h\r\n\r\n"),
+            ("431", f"GET / HTTP/1.1\r\nhost: h\r\nx: {long}{long}\r\n\r\n"),
+            ("431", f"GET / HTTP/1.1\r\nhost: h\r\nx: {long}\r\ny: {long}\r\n\r\n"),
+            ("200", "GET / HTTP/1.1\r\nhost: h\r\na: 1\r\nb: 1\r\nc: 1\r\nd: 1\r\n\r\n"),
+            ("431", "GET / HTTP/1.1\r\nhost: h\r\na: 1\r\nb: 1\r\nc: 1\r\nd: 1\r\ne: 1\r\n\r\n"),
+            ("200", "POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 10\r\n\r\n0123456789"),
+            ("413", "POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 11\r\n\r\n0123456789a"),
+        ],
+    );
+}

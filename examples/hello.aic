@@ -1,0 +1,72 @@
+//! A server and a client in one program.
+//!
+//! Run: aic run examples/hello.aic
+import http;
+import http.client;
+import http.server;
+import std.concurrent;
+import std.io;
+import std.net;
+import std.result;
+import std.vec;
+
+fn answer(request: Request) -> Response {
+    if request.method != "GET" {
+        return http.empty(405).with_header("allow", "GET");
+    };
+    if request.path != "/hello" {
+        return http.text(404, "nothing here");
+    };
+    let name = request.query_value("name").unwrap_or("world");
+    http.text(200, f"hello {name}")
+        .with_header("set-cookie", "a=1")
+        .with_header("set-cookie", "b=2")
+}
+
+fn talk(address: String) -> Result[(), HttpError]
+    effects { io, net, time }
+    capabilities { io, net, time }
+{
+    let mut connection = client.connect(f"http://{address}", client.default_config())?;
+    for target in ["/hello", "/hello?name=Ann%20B", "/other"] {
+        let response = connection.send(http.request("GET", target))?;
+        println_str(f"{response.status} {response.text()?}");
+    };
+    let refused = connection.send(http.request("DELETE", "/hello"))?;
+    println_str(f"{refused.status} allow: {refused.headers.get("allow").unwrap_or("-")}");
+    Ok(())
+}
+
+fn main() -> Int
+    effects { concurrency, io, net, time }
+    capabilities { concurrency, io, net, time }
+{
+    // Port 0 lets the system choose a port.
+    let Ok(listener) = net.tcp_listen("127.0.0.1:0") else {
+        return 1;
+    };
+    let Ok(address) = net.tcp_local_addr(listener) else {
+        return 1;
+    };
+    let Ok(stop) = server.new_stop() else {
+        return 1;
+    };
+    let mut config = server.default_config();
+    config.stop = Some(stop);
+    let Ok(running) = try_spawn(|| -> Bool {
+        server.serve(listener, config, answer).is_ok()
+    }) else {
+        return 1;
+    };
+    let result = talk(address);
+    stop.stop();
+    if let Err(error) = result {
+        eprint_str(f"{error}\n");
+        return 1;
+    };
+    if join_value(running).unwrap_or(false) {
+        0
+    } else {
+        1
+    }
+}

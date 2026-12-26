@@ -1,0 +1,85 @@
+//! A server and a client with TLS. The certificate and its key come from files:
+//!
+//!     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+//!         -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout key.pem -out cert.pem
+//!     CERT=cert.pem KEY=key.pem aic run examples/tls.aic
+import http;
+import http.client;
+import http.server;
+import std.concurrent;
+import std.env;
+import std.fs;
+import std.io;
+import std.net;
+import std.result;
+import std.string;
+import std.tls;
+
+fn read(name: String) -> Option[String] effects { env, fs } capabilities { env, fs } {
+    match env.get(name) {
+        Ok(path) => fs.read_text(path).ok(),
+        Err(_) => None,
+    }
+}
+
+fn main() -> Int
+    effects { concurrency, env, fs, io, net, time }
+    capabilities { concurrency, env, fs, io, net, time }
+{
+    let (Some(certificate), Some(key)) = (read("CERT"), read("KEY")) else {
+        eprint_str("CERT and KEY are the paths of a certificate and its key\n");
+        return 2;
+    };
+    let own = TlsConfig {
+        verify_server: false,
+        ca_cert_pem: None,
+        client_cert_pem: Some(certificate),
+        client_key_pem: Some(key),
+        server_name: None,
+    };
+    let Ok(listener) = net.tcp_listen("127.0.0.1:0") else {
+        return 1;
+    };
+    let Ok(address) = net.tcp_local_addr(listener) else {
+        return 1;
+    };
+    let Ok(stop) = server.new_stop() else {
+        return 1;
+    };
+    let mut config = server.default_config();
+    config.stop = Some(stop);
+    let Ok(running) = try_spawn(|| -> Bool {
+        server.serve_tls(listener, config, own, |request: Request| -> Response {
+            http.text(200, f"secret for {request.path}")
+        }).is_ok()
+    }) else {
+        return 1;
+    };
+    // The client trusts only this certificate, and only for the host `localhost`.
+    let mut trusted = tls.default_tls_config();
+    trusted.ca_cert_pem = Some(certificate);
+    let port = string.replace(address, "127.0.0.1:", "");
+    let right = client.get_tls(f"https://localhost:{port}/a", client.default_config(), trusted);
+    let wrong = client.get_tls(f"https://127.0.0.1:{port}/a", client.default_config(), trusted);
+    stop.stop();
+    let is_ended = join_value(running).unwrap_or(false);
+    match right {
+        Ok(response) => println_str(f"{response.status} {response.text().unwrap_or("?")}"),
+        Err(error) => {
+            eprint_str(f"localhost: {error}\n");
+            return 1;
+        },
+    };
+    match wrong {
+        Ok(_) => {
+            eprint_str("the certificate is not for 127.0.0.1\n");
+            return 1;
+        },
+        Err(error) => println_str(f"{error}"),
+    };
+    if is_ended {
+        0
+    } else {
+        1
+    }
+}

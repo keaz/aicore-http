@@ -1,0 +1,452 @@
+/// The messages of HTTP/1.1: requests, responses, headers and errors.
+///
+/// `http.server` answers requests, and `http.client` sends them.
+module http;
+
+import std.bytes;
+import std.net;
+import std.option;
+import std.result;
+import std.string;
+import std.tls;
+import std.traits;
+import std.vec;
+
+/// Why a message could not be read or sent.
+#[derive(Eq, Debug)]
+pub enum HttpError {
+    /// The message breaks a rule of HTTP/1.1, or a URL is wrong. The text says how.
+    InvalidMessage(String),
+    /// The other side uses a version other than HTTP/1.0 and HTTP/1.1.
+    UnsupportedVersion,
+    /// The other side uses a `transfer-encoding` other than `chunked`.
+    UnsupportedEncoding,
+    /// The first line of a message has more bytes than `Limits.line_bytes`.
+    LineTooLong,
+    /// The headers have more bytes than `Limits.head_bytes`, or are more than
+    /// `Limits.header_count`.
+    HeadTooLarge,
+    /// The body has more bytes than `Limits.body_bytes`.
+    BodyTooLarge,
+    /// The time for this step is over.
+    Timeout,
+    /// The connection ended, or this side ended it.
+    ConnectionClosed,
+    /// The call comes at the wrong time, for example a second answer to one request.
+    /// The text says what is wrong.
+    WrongOrder(String),
+    /// The system refused something, for example because of too many open connections.
+    System(String),
+}
+
+impl Display[HttpError] {
+    fn display(self: HttpError) -> String {
+        match self {
+            InvalidMessage(reason) => f"wrong message: {reason}",
+            UnsupportedVersion => "the version of HTTP is not supported",
+            UnsupportedEncoding => "the transfer-encoding is not supported",
+            LineTooLong => "the first line is too long",
+            HeadTooLarge => "the headers are too large",
+            BodyTooLarge => "the body is too large",
+            Timeout => "the time is over",
+            ConnectionClosed => "the connection is closed",
+            WrongOrder(reason) => f"wrong call: {reason}",
+            System(reason) => reason,
+        }
+    }
+}
+
+/// How large the parts of a message can be.
+#[derive(Eq, Debug)]
+pub struct Limits {
+    /// The bytes of the first line, for example `GET /index.html HTTP/1.1`.
+    pub line_bytes: Int,
+    /// The bytes of all headers together.
+    pub head_bytes: Int,
+    /// The number of headers.
+    pub header_count: Int,
+    /// The bytes of a body that comes in. A body that a program reads in parts has the
+    /// limit too.
+    pub body_bytes: Int,
+}
+
+/// 8 KiB for the first line, 32 KiB and 128 headers, and 1 MiB for the body.
+pub fn default_limits() -> Limits {
+    Limits {line_bytes: 8192, head_bytes: 32768, header_count: 128, body_bytes: 1048576}
+}
+
+/// One header. The name is as the sender wrote it.
+#[derive(Eq, Debug)]
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+/// The headers of a message in their order. A name can come more than once, and the
+/// case of a name does not matter.
+///
+/// ```aic
+/// let mut headers = http.new_headers();
+/// headers.add("set-cookie", "a=1");
+/// headers.add("set-cookie", "b=2");
+/// headers.all("Set-Cookie")   // ["a=1", "b=2"]
+/// ```
+#[derive(Eq, Debug)]
+pub struct Headers {
+    items: Vec[Header],
+}
+
+/// No headers.
+pub fn new_headers() -> Headers {
+    Headers {items: vec.new_vec()}
+}
+
+/// True when two names of headers are equal without their case.
+pub(crate) fn same_name(left: String, right: String) -> Bool {
+    left.len() == right.len() && (left == right || string.to_lower(left) == string.to_lower(right))
+}
+
+impl Headers {
+    /// Adds a header. The headers with the same name stay.
+    pub fn add(&mut self, name: String, value: String) -> () {
+        self.items = vec.push(self.items, Header {name: name, value: value});
+    }
+
+    /// Sets a header. The headers with the same name go away.
+    pub fn set(&mut self, name: String, value: String) -> () {
+        self.remove(name);
+        self.add(name, value);
+    }
+
+    /// Takes all headers with this name away.
+    pub fn remove(&mut self, name: String) -> () {
+        self.items = self.items.filter_vec(|item: Header| !same_name(item.name, name));
+    }
+
+    /// The value of the first header with this name.
+    pub fn get(self: Headers, name: String) -> Option[String] {
+        for item in self.items {
+            if same_name(item.name, name) {
+                return Some(item.value);
+            };
+        };
+        None
+    }
+
+    /// The values of all headers with this name.
+    pub fn all(self: Headers, name: String) -> Vec[String] {
+        let mut out: Vec[String] = vec.new_vec();
+        for item in self.items {
+            if same_name(item.name, name) {
+                out = vec.push(out, item.value);
+            };
+        };
+        out
+    }
+
+    /// The number of headers.
+    pub fn len(self: Headers) -> Int {
+        self.items.len()
+    }
+
+    /// All headers in their order.
+    pub fn list(self: Headers) -> Vec[Header] {
+        self.items
+    }
+}
+
+/// A request. A server gets it, and a client makes it.
+#[derive(Eq, Debug)]
+pub struct Request {
+    /// For example `GET`. Every word that HTTP allows can come here, so compare it with
+    /// the methods that the program knows.
+    pub method: String,
+    /// The part of the target before the `?`, as the client sent it: `%20` is still there.
+    pub path: String,
+    /// The part of the target after the `?`, as the client sent it.
+    pub query: String,
+    pub headers: Headers,
+    pub body: Bytes,
+    /// True for HTTP/1.0. A client sends HTTP/1.1.
+    pub is_http_1_0: Bool,
+}
+
+/// A request without headers and body. `target` is a path and perhaps a query:
+/// `/search?q=aicore`.
+pub fn request(method: String, target: String) -> Request {
+    let (path, query) = split_target(target);
+    Request {
+        method: method,
+        path: path,
+        query: query,
+        headers: new_headers(),
+        body: bytes.empty(),
+        is_http_1_0: false,
+    }
+}
+
+/// The path and the query of a target.
+pub(crate) fn split_target(target: String) -> (String, String) {
+    match string.index_of(target, "?") {
+        Some(mark) => (
+            bytes.byte_substring(target, 0, mark),
+            bytes.byte_substring(target, mark + 1, target.len()),
+        ),
+        None => (target, ""),
+    }
+}
+
+impl Request {
+    /// The request with one more header.
+    pub fn with_header(self: Request, name: String, value: String) -> Request {
+        let mut out = self;
+        out.headers.add(name, value);
+        out
+    }
+
+    /// The request with this body, and with `content-type`.
+    pub fn with_body(self: Request, content_type: String, body: Bytes) -> Request {
+        let mut out = self;
+        out.headers.set("content-type", content_type);
+        out.body = body;
+        out
+    }
+
+    /// The body as a text. `InvalidMessage` when it is not UTF-8.
+    pub fn text(self: Request) -> Result[String, HttpError] {
+        body_text(self.body)
+    }
+
+    /// The first value of a name in the query, decoded: `q=a%20b` gives `a b` for `q`.
+    /// `None` when the name does not come, or when its value cannot be decoded.
+    pub fn query_value(self: Request, name: String) -> Option[String] {
+        for pair in query_pairs(self.query) {
+            if pair.0 == name {
+                return Some(pair.1);
+            };
+        };
+        None
+    }
+
+    /// All names and values of the query in their order, decoded.
+    pub fn query_values(self: Request) -> Vec[(String, String)] {
+        query_pairs(self.query)
+    }
+}
+
+/// The answer to a request.
+#[derive(Eq, Debug)]
+pub struct Response {
+    /// For example 200. A server can send 200 to 599.
+    pub status: Int,
+    pub headers: Headers,
+    pub body: Bytes,
+}
+
+/// An answer without a body.
+pub fn empty(status: Int) -> Response {
+    Response {status: status, headers: new_headers(), body: bytes.empty()}
+}
+
+/// An answer with bytes. `content_type` is for example `image/png`.
+pub fn data(status: Int, content_type: String, body: Bytes) -> Response {
+    let mut headers = new_headers();
+    headers.add("content-type", content_type);
+    Response {status: status, headers: headers, body: body}
+}
+
+/// An answer with a plain text.
+pub fn text(status: Int, body: String) -> Response {
+    data(status, "text/plain; charset=utf-8", bytes.from_string(body))
+}
+
+/// An answer with a text that is JSON already.
+pub fn json(status: Int, body: String) -> Response {
+    data(status, "application/json", bytes.from_string(body))
+}
+
+impl Response {
+    /// The answer with one more header. A header with the same name stays, so an answer
+    /// can have several `set-cookie`.
+    pub fn with_header(self: Response, name: String, value: String) -> Response {
+        let mut out = self;
+        out.headers.add(name, value);
+        out
+    }
+
+    /// The body as a text. `InvalidMessage` when it is not UTF-8.
+    pub fn text(self: Response) -> Result[String, HttpError] {
+        body_text(self.body)
+    }
+}
+
+fn body_text(body: Bytes) -> Result[String, HttpError] {
+    match bytes.to_string(body) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(InvalidMessage("the body is not UTF-8")),
+    }
+}
+
+/// The names and values of a query or of a form, decoded. A pair that cannot be decoded
+/// is left out, and a name without `=` has the value `""`.
+pub fn query_pairs(query: String) -> Vec[(String, String)] {
+    let mut out: Vec[(String, String)] = vec.new_vec();
+    if query.is_empty() {
+        return out;
+    };
+    for part in string.split(query, "&") {
+        let (name, value) = match string.index_of(part, "=") {
+            Some(mark) => (
+                bytes.byte_substring(part, 0, mark),
+                bytes.byte_substring(part, mark + 1, part.len()),
+            ),
+            None => (part, ""),
+        };
+        if !part.is_empty() {
+            let clear_name = percent_decode(string.replace(name, "+", " "));
+            let clear_value = percent_decode(string.replace(value, "+", " "));
+            if let (Some(a), Some(b)) = (clear_name, clear_value) {
+                out = vec.push(out, (a, b));
+            };
+        };
+    };
+    out
+}
+
+/// Replaces each `%41` with its byte. `None` when a `%` is not before two hexadecimal
+/// digits, or when the result is not UTF-8.
+///
+/// Decode a part of a path after the path is split: a decoded part can have a `/`.
+pub fn percent_decode(text: String) -> Option[String] {
+    if !string.contains(text, "%") {
+        return Some(text);
+    };
+    let raw = bytes.from_string(text);
+    let size = text.len();
+    let mut out: Vec[UInt8] = vec.new_vec();
+    let mut at = 0;
+    while at < size {
+        if raw[at] == 37u8 {
+            if at + 2 >= size {
+                return None;
+            };
+            let (Some(high), Some(low)) = (hex_digit(raw[at + 1]), hex_digit(raw[at + 2])) else {
+                return None;
+            };
+            out = vec.push(out, (high * 16 + low).wrapping_to_u8());
+            at = at + 3;
+        } else {
+            out = vec.push(out, raw[at]);
+            at = at + 1;
+        };
+    };
+    match bytes.from_byte_values(out) {
+        Ok(joined) => bytes.to_string(joined).ok(),
+        Err(_) => None,
+    }
+}
+
+/// The value of a hexadecimal digit.
+pub(crate) fn hex_digit(digit: UInt8) -> Option[Int] {
+    let code = digit as Int;
+    if 48 <= code && code <= 57 {
+        Some(code - 48)
+    } else if 65 <= code && code <= 70 {
+        Some(code - 55)
+    } else if 97 <= code && code <= 102 {
+        Some(code - 87)
+    } else {
+        None
+    }
+}
+
+/// The usual text for a status, for example `Not Found`. The text is empty for a status
+/// that has none.
+pub fn reason(status: Int) -> String {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Content",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        _ => "",
+    }
+}
+
+/// The error of `std.net` as an error of this package.
+pub(crate) fn from_net(error: NetError) -> HttpError {
+    match error {
+        Timeout => Timeout(),
+        ConnectionClosed => ConnectionClosed(),
+        NotFound => System("the host has no address"),
+        PermissionDenied => System("the system does not allow this connection"),
+        Refused => System("nobody accepts connections at this address"),
+        AddressInUse => System("the address is in use"),
+        InvalidInput => System("the address is not valid"),
+        Cancelled => System("the program cancelled the call"),
+        Io => System("an error of the network"),
+    }
+}
+
+/// The error of a stream as an error of this package.
+pub(crate) fn from_stream(error: ByteStreamError) -> HttpError {
+    match error {
+        Net(inner) => from_net(inner),
+        Tls(inner) => from_tls(inner),
+    }
+}
+
+/// The error of `std.tls` as an error of this package.
+pub(crate) fn from_tls(error: TlsError) -> HttpError {
+    match error {
+        Timeout => Timeout(),
+        ConnectionClosed => ConnectionClosed(),
+        HandshakeFailed => System("TLS: the handshake failed"),
+        CertificateInvalid => System("TLS: the certificate is not valid"),
+        CertificateExpired => System("TLS: the certificate is too old"),
+        HostnameMismatch => System("TLS: the certificate is for another host"),
+        ProtocolError => System("TLS: a certificate or a key is not readable"),
+        ServerNameMissing => System("TLS: the name of the server is missing"),
+        Cancelled => System("TLS: the program cancelled the call"),
+        Io => System("TLS: an error of the network"),
+    }
+}

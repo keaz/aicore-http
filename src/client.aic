@@ -1,0 +1,228 @@
+/// A client for HTTP/1.1.
+///
+/// A `Client` is one connection to one server. It has no pool, follows no redirect, and
+/// keeps no cookies.
+module http.client;
+
+import http;
+import http.wire;
+import std.bytes;
+import std.net;
+import std.option;
+import std.result;
+import std.string;
+import std.time;
+import std.tls;
+import std.url;
+
+/// The limits of a client. All times are in milliseconds.
+pub struct ClientConfig {
+    /// The limits for an answer.
+    pub limits: Limits,
+    /// The time to open the connection, with the handshake of TLS.
+    pub connect_ms: Int,
+    /// The time from the request to the end of the answer.
+    pub answer_ms: Int,
+    /// The time that a server has to take 64 KiB of a request.
+    pub write_ms: Int,
+}
+
+/// `http.default_limits`, 10 s to connect, and 30 s for an answer and for each part of a
+/// request.
+pub fn default_config() -> ClientConfig {
+    ClientConfig {
+        limits: http.default_limits(),
+        connect_ms: 10000,
+        answer_ms: 30000,
+        write_ms: 30000,
+    }
+}
+
+/// One connection to a server. It has one owner, and it closes with it.
+pub struct Client {
+    wire: Wire,
+    config: ClientConfig,
+    host: String,
+    is_open: Bool,
+}
+
+/// The parts of a URL that a client needs.
+struct Place {
+    address: String,
+    host: String,
+    target: String,
+}
+
+fn place(text: String, scheme: String) -> Result[Place, HttpError] {
+    let Ok(view) = url.parse(text) else {
+        return Err(InvalidMessage(f"'{text}' is not a URL"));
+    };
+    if string.to_lower(view.scheme) != scheme {
+        return Err(InvalidMessage(f"the URL does not begin with '{scheme}://'"));
+    };
+    let Ok(address) = url.net_addr(view) else {
+        return Err(InvalidMessage(f"'{text}' has no host"));
+    };
+    let host = if string.contains(view.host, ":") && !string.starts_with(view.host, "[") {
+        f"[{view.host}]"
+    } else {
+        view.host
+    };
+    let path = if view.path.is_empty() {
+        "/"
+    } else {
+        view.path
+    };
+    Ok(Place {
+        address: address,
+        host: match view.port {
+            Some(port) => f"{host}:{port}",
+            None => host,
+        },
+        target: if view.query.is_empty() {
+            path
+        } else {
+            f"{path}?{view.query}"
+        },
+    })
+}
+
+/// Connects to the host of a URL that begins with `http://`. The path of the URL has no
+/// meaning here.
+///
+/// ```aic
+/// let mut connection = client.connect("http://127.0.0.1:8080", client.default_config())?;
+/// let answer = connection.send(http.request("GET", "/health"))?;
+/// ```
+pub fn connect(address: String, config: ClientConfig) -> Result[Client, HttpError]
+    effects { net }
+    capabilities { net }
+{
+    let place = place(address, "http")?;
+    let stream = net.tcp_connect(place.address, config.connect_ms).map_err(http.from_net)?;
+    let _ = net.tcp_set_nodelay(stream, true);
+    Ok(new_client(tls.byte_stream_from_tcp(stream), config, place.host))
+}
+
+/// Connects to the host of a URL that begins with `https://`. The certificate has to be
+/// for this host, as `tls_config` says. `tls.default_tls_config()` trusts the
+/// certificates of the system.
+pub fn connect_tls(
+    address: String,
+    config: ClientConfig,
+    tls_config: TlsConfig,
+) -> Result[Client, HttpError] effects { net } capabilities { net } {
+    let place = place(address, "https")?;
+    let stream = tls.tls_connect_addr(place.address, tls_config, config.connect_ms).map_err(
+        http.from_tls,
+    )?;
+    Ok(new_client(tls.byte_stream_from_tls(stream), config, place.host))
+}
+
+fn new_client(stream: ByteStream, config: ClientConfig, host: String) -> Client {
+    Client {
+        wire: wire.new_wire(stream, config.limits),
+        config: config,
+        host: host,
+        is_open: true,
+    }
+}
+
+/// Gets a URL that begins with `http://`, on a connection of its own.
+pub fn get(address: String, config: ClientConfig) -> Result[Response, HttpError]
+    effects { net, time }
+    capabilities { net, time }
+{
+    let place = place(address, "http")?;
+    let mut client = connect(address, config)?;
+    client.send(http.request("GET", place.target).with_header("connection", "close"))
+}
+
+/// Gets a URL that begins with `https://`, on a connection of its own.
+pub fn get_tls(
+    address: String,
+    config: ClientConfig,
+    tls_config: TlsConfig,
+) -> Result[Response, HttpError] effects { net, time } capabilities { net, time } {
+    let place = place(address, "https")?;
+    let mut client = connect_tls(address, config, tls_config)?;
+    client.send(http.request("GET", place.target).with_header("connection", "close"))
+}
+
+impl Client {
+    /// Sends a request and waits for the whole answer. The headers `host` and
+    /// `content-length` come from the package.
+    ///
+    /// `ConnectionClosed` can mean that the server ended the connection since the last
+    /// request. Then nobody knows whether it did the work of this one, so the program
+    /// decides whether to connect and send again.
+    pub fn send(&mut self, request: Request) -> Result[Response, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        if !self.is_open {
+            return Err(ConnectionClosed());
+        };
+        let line = wire.request_line(request)?;
+        let lines = wire.header_lines(request.headers)?;
+        let host = if request.headers.get("host").is_some() {
+            ""
+        } else {
+            f"host: {self.host}\r\n"
+        };
+        let size = bytes.byte_len(request.body);
+        let length = if size > 0
+            || request.method == "POST"
+            || request.method == "PUT"
+            || request.method == "PATCH"
+        {
+            f"content-length: {size}\r\n"
+        } else {
+            ""
+        };
+        // Only a complete answer opens the connection again.
+        self.is_open = false;
+        let payload = f"{line}{host}{lines}{length}\r\n{request.body.data}";
+        match self.wire.send(bytes.from_string(payload), self.config.write_ms) {
+            Ok(_) => self.answer(request, self.config.answer_ms),
+            Err(error) => {
+                // A server that refuses a request can answer and end before it has all of it.
+                match self.answer(request, 1000) {
+                    Ok(response) => Ok(response),
+                    Err(_) => Err(error),
+                }
+            },
+        }
+    }
+
+    fn answer(&mut self, request: Request, wait_ms: Int) -> Result[Response, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        let deadline = time.monotonic_ms() + wait_ms;
+        loop {
+            let head = self.wire.response_head(request.method, deadline)?;
+            if head.status == 101 {
+                return Err(InvalidMessage("the server changed to another protocol"));
+            };
+            if head.status >= 200 {
+                let is_until_end = if let UntilEnd = self.wire.rest {
+                    true
+                } else {
+                    false
+                };
+                let body = self.wire.whole(deadline)?;
+                let is_ending = head.fields.has_close
+                    || (head.is_http_1_0 && !head.fields.has_keep_alive)
+                    || wire.says_close(request.headers);
+                self.is_open = !is_until_end && !is_ending && self.wire.waiting() == 0;
+                return Ok(Response {status: head.status, headers: head.fields.headers, body: body});
+            };
+        }
+    }
+
+    /// `false` when the connection cannot take another request.
+    pub fn is_open(self: Client) -> Bool {
+        self.is_open
+    }
+}

@@ -1,0 +1,365 @@
+//! Connections that stay open, handlers that panic, times and the end of the server.
+import http;
+import http.server;
+import std.bytes;
+import std.concurrent;
+import std.io;
+import std.net;
+import std.option;
+import std.result;
+import std.string;
+import std.testing;
+import std.time;
+import std.vec;
+import tests.support;
+
+fn hello(request: Request) -> Response effects { panic } {
+    if request.path == "/panic" {
+        panic("the handler was asked to panic");
+    };
+    if request.path == "/none" {
+        return http.empty(204);
+    };
+    if request.path == "/close" {
+        return http.text(200, "bye").with_header("Connection", "close");
+    };
+    if request.path == "/cookies" {
+        return http.text(200, "").with_header("set-cookie", "a=1").with_header("set-cookie", "b=2");
+    };
+    if request.path == "/binary" {
+        return http.data(
+            200,
+            "application/octet-stream",
+            bytes.from_byte_values([0u8, 13u8, 10u8, 255u8]).unwrap_or(bytes.empty()),
+        );
+    };
+    if request.path == "/inject" {
+        return http.empty(200).with_header("x", "a\r\nset-cookie: evil=1");
+    };
+    if request.path == "/length" {
+        return http.text(200, "abc").with_header("Content-Length", "1");
+    };
+    if request.path == "/status" {
+        return http.empty(99);
+    };
+    http.text(200, f"{request.method} {request.path} {request.text().unwrap_or("?")}")
+}
+
+fn get(path: String) -> String {
+    f"GET {path} HTTP/1.1\r\nhost: h\r\n\r\n"
+}
+
+#[test]
+fn an_answer_has_this_form() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), hello);
+    testing.assert_eq(
+        support.talk(running.address, get("/a")),
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 7\r\n\r\nGET /a ",
+    );
+    testing.assert_eq(
+        support.talk(running.address, get("/none")),
+        "HTTP/1.1 204 No Content\r\n\r\n",
+    );
+    testing.assert_eq(
+        support.talk(running.address, get("/cookies")),
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nset-cookie: a=1\r\nset-cookie: b=2\r\ncontent-length: 0\r\n\r\n",
+    );
+    let binary = support.body_of(support.talk(running.address, get("/binary")));
+    testing.assert(bytes.to_byte_values(bytes.from_string(binary)) == [0u8, 13u8, 10u8, 255u8]);
+    // The length is there, and the body is not.
+    testing.assert_eq(
+        support.talk(running.address, "HEAD /a HTTP/1.1\r\nhost: h\r\n\r\n"),
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 8\r\n\r\n",
+    );
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_connection_stays_open() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), hello);
+    // Requests that come together get their answers in the same order.
+    let post = "POST /b HTTP/1.1\r\nhost: h\r\ncontent-length: 3\r\n\r\nabc";
+    let all = support.talk(running.address, f"{get("/a")}{post}\r\n\r\n{get("/c")}");
+    testing.assert_eq(support.statuses(all), "200 200 200");
+    let first = string.index_of(all, "GET /a").unwrap_or(-1);
+    let second = string.index_of(all, "POST /b abc").unwrap_or(-1);
+    let third = string.index_of(all, "GET /c").unwrap_or(-1);
+    testing.assert(0 < first && first < second && second < third);
+    testing.assert(!string.contains(all, "connection:"));
+    // `connection: close` from the client and from the handler.
+    let words = "GET /a HTTP/1.1\r\nhost: h\r\nconnection: x, CLOSE\r\n\r\n";
+    let ended = support.talk(running.address, f"{words}{get("/c")}");
+    testing.assert_eq(support.statuses(ended), "200");
+    testing.assert(string.contains(ended, "connection: close\r\n"));
+    testing.assert_eq(
+        support.statuses(support.talk(running.address, f"{get("/close")}{get("/c")}")),
+        "200",
+    );
+    // HTTP/1.0 ends, unless the client wants to go on.
+    let old = "GET /a HTTP/1.0\r\n\r\n";
+    testing.assert_eq(support.statuses(support.talk(running.address, f"{old}{old}")), "200");
+    let kept = "GET /a HTTP/1.0\r\nconnection: Keep-Alive\r\n\r\n";
+    let two = support.talk(running.address, f"{kept}{old}");
+    testing.assert_eq(support.statuses(two), "200 200");
+    testing.assert(string.contains(two, "connection: keep-alive\r\n"));
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_panic_gives_500_and_the_server_goes_on() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), hello);
+    for path in ["/panic", "/inject", "/length", "/status"] {
+        let answer = support.talk(running.address, f"{get(path)}{get("/a")}");
+        testing.assert_eq_msg(
+            answer,
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            path,
+        );
+        testing.assert_eq(support.statuses(support.talk(running.address, get("/a"))), "200");
+    };
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_client_can_wait_for_100() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), hello);
+    let stream = support.open(running.address);
+    let head = "POST /a HTTP/1.1\r\nhost: h\r\nexpect: 100-Continue\r\ncontent-length: 3\r\n\r\n";
+    let _ = net.tcp_send(stream, bytes.from_string(head));
+    let first = support.read_all(stream, 300);
+    testing.assert_eq(first, "HTTP/1.1 100 Continue\r\n\r\n");
+    let _ = net.tcp_send(stream, bytes.from_string("abc"));
+    testing.assert_eq(support.body_of(support.read_all(stream, 300)), "POST /a abc");
+    // The body is there already, so nobody waits.
+    testing.assert_eq(support.statuses(support.talk(running.address, f"{head}abc")), "200");
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_request_can_come_in_small_pieces() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), hello);
+    let text = "POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+    let mut pieces: Vec[String] = vec.new_vec();
+    for i in 0..text.len() {
+        pieces = vec.push(pieces, bytes.byte_substring(text, i, i + 1));
+    };
+    testing.assert_eq(
+        support.body_of(support.talk_slowly(running.address, pieces, 1)),
+        "POST /a abcde",
+    );
+    let parts = ["POST /b HTTP/1.1\r\nhost: h\r\ncontent-len", "gth: 6\r\n\r\nab", "cd", "ef"];
+    testing.assert_eq(
+        support.body_of(support.talk_slowly(running.address, parts, 20)),
+        "POST /b abcdef",
+    );
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_client_that_goes_away_gets_no_answer() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), hello);
+    testing.assert_eq(support.talk(running.address, ""), "");
+    testing.assert_eq(support.talk(running.address, "GET / HT"), "");
+    testing.assert_eq(
+        support.talk(
+            running.address,
+            "POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 10\r\n\r\nabc",
+        ),
+        "",
+    );
+    testing.assert_eq(support.statuses(support.talk(running.address, get("/a"))), "200");
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_slow_client_gets_408_and_holds_nobody() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), hello);
+    // One client stops in the head, one in the body, and one sends nothing at all.
+    let in_head = support.open(running.address);
+    let _ = net.tcp_send(in_head, bytes.from_string("GET /a HTTP/1.1\r\nhos"));
+    let in_body = support.open(running.address);
+    let _ = net.tcp_send(
+        in_body,
+        bytes.from_string("POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nab"),
+    );
+    let silent = support.open(running.address);
+    let start = time.monotonic_ms();
+    testing.assert_eq(support.statuses(support.talk(running.address, get("/a"))), "200");
+    testing.assert(time.monotonic_ms() - start < 900);
+    testing.assert_eq(support.statuses(support.read_all(in_head, 5000)), "408");
+    testing.assert_eq(support.statuses(support.read_all(in_body, 5000)), "408");
+    testing.assert_eq(support.read_all(silent, 6000), "");
+    let waited = time.monotonic_ms() - start;
+    testing.assert_msg(2500 < waited && waited < 5900, f"{waited} ms");
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_client_that_does_not_read_loses_the_connection() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let mut config = support.quick_config();
+    config.write_ms = 500;
+    // The one place for a connection is free again only when the first one ends.
+    config.connections = 1;
+    let running = support.start(config, |request: Request| -> Response {
+        http.text(200, string.repeat("a", if request.path == "/large" {
+            30000000
+        } else {
+            1
+        }))
+    });
+    let greedy = support.open(running.address);
+    let start = time.monotonic_ms();
+    let _ = net.tcp_send(greedy, bytes.from_string(get("/large")));
+    time.sleep_ms(200);
+    testing.assert_eq(support.statuses(support.talk(running.address, get("/a"))), "200");
+    let waited = time.monotonic_ms() - start;
+    testing.assert_msg(400 < waited && waited < 3000, f"{waited} ms");
+    testing.assert(running.end());
+    let _ = net.tcp_close(greedy);
+}
+
+#[test]
+fn a_drop_of_bytes_does_not_win_time() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), hello);
+    let stream = support.open(running.address);
+    let start = time.monotonic_ms();
+    let mut sent = 0;
+    while sent < 40 && time.monotonic_ms() - start < 4000 {
+        if net.tcp_send(stream, bytes.from_string("G")).is_err() {
+            break;
+        };
+        if net.tcp_recv(stream, 100, 100).is_ok() {
+            break;
+        };
+        sent = sent + 1;
+    };
+    let waited = time.monotonic_ms() - start;
+    testing.assert_msg(900 < waited && waited < 3000, f"{waited} ms");
+    testing.assert(running.end());
+}
+
+#[test]
+fn stop_ends_the_requests_that_run() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), |request: Request| -> Response {
+        time.sleep_ms(600);
+        http.text(200, request.path)
+    });
+    let stream = support.open(running.address);
+    let _ = net.tcp_send(stream, bytes.from_string(f"{get("/slow")}{get("/next")}"));
+    let idle = support.open(running.address);
+    time.sleep_ms(200);
+    testing.assert(running.end());
+    let answer = support.read_all(stream, 1000);
+    testing.assert_eq(support.statuses(answer), "200");
+    testing.assert(string.contains(answer, "connection: close\r\n"));
+    testing.assert_eq(support.read_all(idle, 1000), "");
+    testing.assert(net.tcp_connect(running.address, 500).is_err());
+}
+
+#[test]
+fn a_full_server_lets_clients_wait() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let mut config = support.quick_config();
+    config.connections = 2;
+    let running = support.start(config, hello);
+    let first = support.open(running.address);
+    let second = support.open(running.address);
+    let _ = net.tcp_send(first, bytes.from_string(get("/a")));
+    let _ = net.tcp_send(second, bytes.from_string(get("/a")));
+    testing.assert_eq(support.statuses(support.read_all(first, 300)), "200");
+    testing.assert_eq(support.statuses(support.read_all(second, 300)), "200");
+    let third = support.open(running.address);
+    let _ = net.tcp_send(third, bytes.from_string(get("/a")));
+    testing.assert_eq(support.read_all(third, 300), "");
+    let _ = net.tcp_close(first);
+    testing.assert_eq(support.statuses(support.read_all(third, 1000)), "200");
+    testing.assert(running.end());
+}
+
+#[test]
+fn many_clients_at_one_time() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), hello);
+    let address = running.address;
+    let mut tasks: Vec[Task[Bool]] = vec.new_vec();
+    for i in 0..16 {
+        let Ok(task) = try_spawn(|| -> Bool {
+            let one = f"POST /{i} HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nab";
+            let answer = support.talk(address, string.repeat(one, 20));
+            string.split(answer, f"POST /{i} ab").len() == 21
+        }) else {
+            testing.fail("no task");
+            return;
+        };
+        tasks = vec.push(tasks, task);
+    };
+    for task in tasks {
+        testing.assert(join_value(task).unwrap_or(false));
+    };
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_program_can_accept_a_client_itself() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let Ok(listener) = net.tcp_listen("127.0.0.1:0") else {
+        testing.fail("no listener");
+        return;
+    };
+    let address = net.tcp_local_addr(listener).unwrap_or("");
+    for item in [
+        (f"{get("/a")}{get("/b")}", Ok(2)),
+        ("", Ok(0)),
+        ("GET /", Err(ConnectionClosed())),
+        ("G(T / HTTP/1.1\r\n\r\n", Err(InvalidMessage("the method is not valid"))),
+    ] {
+        let Ok(client) = try_spawn(|| -> String {
+            support.talk(address, item.0)
+        }) else {
+            testing.fail("no task");
+            return;
+        };
+        let Ok(stream) = net.tcp_accept(listener, 2000) else {
+            testing.fail("no client");
+            return;
+        };
+        testing.assert(server.serve_connection(stream, support.quick_config(), hello) == item.1);
+        let _ = join_value(client);
+    };
+}

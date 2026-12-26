@@ -1,0 +1,130 @@
+//! Runs through the ways in which a connection can end. `ci.sh` starts it with
+//! `--check-leaks`, which fails when memory or a socket is left.
+import http;
+import http.client;
+import http.server;
+import std.bytes;
+import std.concurrent;
+import std.io;
+import std.net;
+import std.option;
+import std.result;
+import std.string;
+import std.time;
+import std.vec;
+
+fn short(request: Request) -> Response effects { panic } {
+    let copy = string.repeat(request.path, 3);
+    if request.path == "/panic" {
+        panic("asked");
+    };
+    if request.path == "/wrong" {
+        return http.text(200, copy).with_header("x", "a\nb");
+    };
+    http.text(200, copy)
+}
+
+fn long(exchange: Exchange) -> () effects { concurrency, net, panic, time } capabilities { time } {
+    let path = exchange.request.path;
+    if path == "/whole" {
+        if let Ok(body) = exchange.read_body() {
+            let _ = exchange.send(http.data(200, "text/plain", body));
+        };
+        return;
+    };
+    let _ = exchange.start(200, http.new_headers(), None);
+    if let Ok(Some(part)) = exchange.read_part(3) {
+        let _ = exchange.write(part);
+    };
+    if path == "/panic" {
+        panic("asked");
+    };
+    let _ = exchange.finish();
+}
+
+fn send_text(address: String, text: String) -> Int effects { net } capabilities { net } {
+    let Ok(stream) = net.tcp_connect(address, 1000) else {
+        return 0;
+    };
+    let _ = net.tcp_send(stream, bytes.from_string(text));
+    let _ = net.tcp_shutdown_write(stream);
+    let mut size = 0;
+    while let Ok(part) = net.tcp_recv(stream, 4096, 3000) {
+        size = size + bytes.byte_len(part);
+    };
+    size
+}
+
+fn config(stop: Stop) -> ServerConfig {
+    let mut out = server.default_config();
+    out.limits.body_bytes = 100;
+    out.head_ms = 300;
+    out.stop = Some(stop);
+    out
+}
+
+fn main() -> Int
+    effects { concurrency, io, net, time }
+    capabilities { concurrency, io, net, time }
+{
+    let head = "HTTP/1.1\r\nhost: h\r\n";
+    let texts = [
+        f"GET /a {head}\r\nGET /b {head}\r\n",
+        f"GET /panic {head}\r\n",
+        f"GET /wrong {head}\r\n",
+        f"POST /whole {head}content-length: 4\r\n\r\nabcd",
+        f"POST /whole {head}transfer-encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n",
+        f"POST /a {head}transfer-encoding: chunked\r\n\r\n2\r\nab\r\nx\r\n",
+        f"POST /a {head}content-length: 400\r\n\r\n",
+        f"POST /a {head}content-length: 4\r\ntransfer-encoding: chunked\r\n\r\n",
+        f"POST /a {head}content-length: 40\r\n\r\nabc",
+        f"GET /a {head}x: a\nb\r\n\r\n",
+        "GET /",
+        "",
+    ];
+    for form in 0..2 {
+        let Ok(listener) = net.tcp_listen("127.0.0.1:0") else {
+            return 1;
+        };
+        let Ok(address) = net.tcp_local_addr(listener) else {
+            return 1;
+        };
+        let Ok(stop) = server.new_stop() else {
+            return 1;
+        };
+        let Ok(running) = try_spawn(|| -> Bool {
+            if form == 0 {
+                server.serve(listener, config(stop), short).is_ok()
+            } else {
+                server.serve_exchanges(listener, config(stop), long).is_ok()
+            }
+        }) else {
+            return 1;
+        };
+        let mut size = 0;
+        for text in texts {
+            size = size + send_text(address, text);
+        };
+        // A client that is too slow, and one that goes away without a word.
+        if let Ok(slow) = net.tcp_connect(address, 1000) {
+            let _ = net.tcp_send(slow, bytes.from_string("GET"));
+            time.sleep_ms(500);
+        };
+        if let Ok(opened) = client.connect(f"http://{address}", client.default_config()) {
+            let mut connection = opened;
+            for path in ["/whole", "/whole", "/panic", "/whole"] {
+                let _ = connection.send(http.request("POST", path).with_body(
+                    "text/plain",
+                    bytes.from_string("text"),
+                ));
+            };
+        };
+        let _ = client.get("http://127.0.0.1:1/", client.default_config());
+        stop.stop();
+        if !join_value(running).unwrap_or(false) || size == 0 {
+            return 1;
+        };
+    };
+    println_str("ok");
+    0
+}

@@ -1,0 +1,264 @@
+//! Bodies and answers in parts.
+import http;
+import http.server;
+import std.bytes;
+import std.concurrent;
+import std.io;
+import std.net;
+import std.option;
+import std.result;
+import std.string;
+import std.testing;
+import std.time;
+import std.vec;
+import tests.support;
+
+fn post(path: String, body: String) -> String {
+    f"POST {path} HTTP/1.1\r\nhost: h\r\ncontent-length: {body.len()}\r\n\r\n{body}"
+}
+
+/// Reads the body in parts of four bytes and sends each part back with a line around it.
+fn parts(exchange: Exchange, length: Option[Int]) -> Result[(), HttpError]
+    effects { concurrency, net, time }
+    capabilities { time }
+{
+    let mut headers = http.new_headers();
+    headers.add("x-first", "1");
+    exchange.start(200, headers, length)?;
+    loop {
+        match exchange.read_part(4)? {
+            Some(part) => {
+                exchange.write(bytes.from_string(f"<{part.data}>"))?;
+            },
+            None => {
+                return exchange.finish();
+            },
+        };
+    }
+}
+
+fn handler(exchange: Exchange) -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { time }
+{
+    let path = exchange.request.path;
+    if path == "/parts" {
+        let _ = parts(exchange, None);
+    } else if path == "/length" {
+        let _ = parts(exchange, Some(12));
+    } else if path == "/whole" {
+        let Ok(body) = exchange.read_body() else {
+            return;
+        };
+        let _ = exchange.send(http.data(200, "text/plain", body));
+        testing.assert(
+            exchange.send(http.empty(200)) == Err(WrongOrder("the request has an answer already")),
+        );
+    } else if path == "/early" {
+        let _ = exchange.send(http.text(403, "no"));
+    } else if path == "/half" {
+        let _ = exchange.start(200, http.new_headers(), None);
+        let _ = exchange.write(bytes.from_string("half"));
+    } else if path == "/panic-late" {
+        let _ = exchange.start(200, http.new_headers(), None);
+        let _ = exchange.write(bytes.from_string("half"));
+        panic("late");
+    } else if path == "/panic" {
+        panic("early");
+    } else if path == "/ignore" {
+        let _ = exchange.read_body();
+    } else if path == "/peer" {
+        let _ = exchange.send(http.text(200, exchange.peer_address()));
+    } else if path == "/order" {
+        testing.assert(exchange.write(bytes.from_string("a")).is_err());
+        testing.assert(exchange.finish().is_err());
+        testing.assert(exchange.read_part(0).is_err());
+        let mut bad = http.new_headers();
+        bad.add("x", "a\nb");
+        testing.assert(exchange.start(200, bad, None).is_err());
+        testing.assert(exchange.start(200, http.new_headers(), Some(-1)).is_err());
+        testing.assert(exchange.start(150, http.new_headers(), None).is_err());
+        testing.assert(exchange.start(200, http.new_headers(), Some(3)).is_ok());
+        testing.assert(exchange.write(bytes.from_string("abcd")).is_err());
+        testing.assert(exchange.write(bytes.from_string("ab")).is_ok());
+        testing.assert(exchange.finish().is_err());
+        testing.assert(exchange.write(bytes.empty()).is_ok());
+        testing.assert(exchange.write(bytes.from_string("c")).is_ok());
+        testing.assert(exchange.finish().is_ok());
+        testing.assert(exchange.write(bytes.from_string("d")).is_err());
+    };
+}
+
+#[test]
+fn a_body_goes_in_and_out_in_parts() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start_exchanges(support.quick_config(), handler);
+    testing.assert_eq(
+        support.talk(running.address, post("/parts", "abcdefghi")),
+        "HTTP/1.1 200 OK\r\nx-first: 1\r\ntransfer-encoding: chunked\r\n\r\n6\r\n<abcd>\r\n6\r\n<efgh>\r\n3\r\n<i>\r\n0\r\n\r\n",
+    );
+    testing.assert_eq(
+        support.talk(running.address, post("/length", "abcdefgh")),
+        "HTTP/1.1 200 OK\r\nx-first: 1\r\ncontent-length: 12\r\n\r\n<abcd><efgh>",
+    );
+    let chunks = "POST /parts HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n6\r\nabcdef\r\n1\r\ng\r\n0\r\n\r\n";
+    testing.assert_eq(
+        support.body_of(support.talk(running.address, chunks)),
+        "6\r\n<abcd>\r\n4\r\n<ef>\r\n3\r\n<g>\r\n0\r\n\r\n",
+    );
+    // HTTP/1.0 has no chunks: the end of the connection is the end of the body.
+    testing.assert_eq(
+        support.talk(
+            running.address,
+            "POST /parts HTTP/1.0\r\nconnection: keep-alive\r\ncontent-length: 5\r\n\r\nabcde",
+        ),
+        "HTTP/1.1 200 OK\r\nx-first: 1\r\nconnection: close\r\n\r\n<abcd><e>",
+    );
+    testing.assert_eq(
+        support.talk(
+            running.address,
+            "HEAD /parts HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nab",
+        ),
+        "HTTP/1.1 200 OK\r\nx-first: 1\r\ntransfer-encoding: chunked\r\n\r\n",
+    );
+    let peer = support.body_of(support.talk(running.address, post("/peer", "")));
+    testing.assert(string.starts_with(peer, "127.0.0.1:"));
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_large_body_does_not_change() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start_exchanges(support.quick_config(), handler);
+    let body = string.repeat("0123456789abcdef", 60000);
+    let answer = support.talk(running.address, post("/whole", body));
+    testing.assert_eq(support.statuses(bytes.byte_substring(answer, 0, 100)), "200");
+    testing.assert(support.body_of(answer) == body);
+    testing.assert_eq(
+        support.statuses(support.talk(
+            running.address,
+            post("/whole", string.repeat("a", 1048577)),
+        )),
+        "413",
+    );
+    testing.assert(running.end());
+}
+
+#[test]
+fn an_answer_that_is_not_complete_ends_the_connection() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start_exchanges(support.quick_config(), handler);
+    for path in ["/half", "/panic-late"] {
+        let answer = support.talk(running.address, f"{post(path, "")}{post("/peer", "")}");
+        testing.assert_eq(
+            answer,
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\nhalf\r\n",
+        );
+    };
+    for path in ["/panic", "/unknown", "/ignore"] {
+        let answer = support.talk(running.address, f"{post(path, "a")}{post("/peer", "")}");
+        testing.assert_eq(
+            answer,
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+    };
+    // The handler did not answer because the body was wrong.
+    let bad = "POST /ignore HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\nx\r\n";
+    testing.assert_eq(support.statuses(support.talk(running.address, bad)), "400");
+    testing.assert(running.end());
+}
+
+#[test]
+fn wrong_calls_are_errors() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start_exchanges(support.quick_config(), handler);
+    let answer = support.talk(running.address, f"{post("/order", "")}{post("/peer", "")}");
+    testing.assert_eq(support.statuses(answer), "200 200");
+    testing.assert(string.contains(answer, "content-length: 3\r\n\r\nabcHTTP/1.1"));
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_body_that_nobody_read_does_not_become_a_request() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start_exchanges(support.quick_config(), handler);
+    let hidden = "GET /peer HTTP/1.1\r\nhost: h\r\n\r\n";
+    let short = support.talk(running.address, f"{post("/early", hidden)}{post("/whole", "x")}");
+    testing.assert_eq(support.statuses(short), "403 200");
+    // A long rest is not worth the time, so the connection ends.
+    let long = support.talk(
+        running.address,
+        f"{post("/early", string.repeat(hidden, 5000))}{post("/whole", "x")}",
+    );
+    testing.assert_eq(support.statuses(long), "403");
+    testing.assert(string.contains(long, "connection: close\r\n"));
+    // The client waits with its body, so it is not clear whether the body comes.
+    let waiting = "POST /early HTTP/1.1\r\nhost: h\r\nexpect: 100-continue\r\ncontent-length: 5\r\n\r\n";
+    let refused = support.talk(running.address, waiting);
+    testing.assert_eq(support.statuses(refused), "403");
+    testing.assert(string.contains(refused, "connection: close\r\n"));
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_copy_of_an_exchange_does_not_reach_the_next_request() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let Ok(ends) = try_buffered_channel::[Bool](4) else {
+        testing.fail("no channel");
+        return;
+    };
+    let (gives, takes) = ends;
+    let running = support.start_exchanges(support.quick_config(), |exchange: Exchange| -> () {
+        if exchange.request.path == "/keep" {
+            let _ = try_spawn(|| -> () {
+                time.sleep_ms(300);
+                let is_refused = exchange.send(http.text(200, "late")).is_err()
+                    && exchange.read_body().is_err()
+                    && exchange.peer_address() != "";
+                let _ = send(gives, is_refused);
+            });
+            let _ = exchange.send(http.text(200, "first"));
+        } else {
+            time.sleep_ms(600);
+            let _ = exchange.send(http.text(200, "second"));
+        };
+    });
+    let answer = support.talk(running.address, f"{post("/keep", "")}{post("/next", "")}");
+    testing.assert_eq(support.statuses(answer), "200 200");
+    testing.assert(string.contains(answer, "first"));
+    testing.assert(string.contains(answer, "second"));
+    testing.assert(!string.contains(answer, "late"));
+    testing.assert(recv_timeout(takes, 2000).unwrap_or(false));
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_copy_of_an_exchange_does_not_hold_the_connection() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start_exchanges(support.quick_config(), |exchange: Exchange| -> () {
+        let _ = try_spawn(|| -> () {
+            time.sleep_ms(2000);
+            let _ = exchange.finish();
+        });
+        let _ = exchange.send(http.text(200, "first").with_header("connection", "close"));
+    });
+    let start = time.monotonic_ms();
+    testing.assert_eq(support.statuses(support.talk(running.address, post("/", ""))), "200");
+    let waited = time.monotonic_ms() - start;
+    testing.assert_msg(waited < 1000, f"{waited} ms");
+    testing.assert(running.end());
+}

@@ -1,0 +1,880 @@
+/// One connection: it reads the heads and the bodies of messages, and writes them.
+///
+/// The reader refuses everything that two programs could understand in two ways. After an
+/// error nobody knows where the next message begins, so the connection has to end.
+module http.wire;
+
+import http;
+import std.bytes;
+import std.net;
+import std.option;
+import std.result;
+import std.string;
+import std.time;
+import std.tls;
+import std.vec;
+
+/// What comes next in the body of a message.
+pub(crate) enum Rest {
+    /// The body is complete.
+    Done,
+    /// So many bytes.
+    Length(Int),
+    /// The line with the size of a chunk.
+    ChunkSize,
+    /// So many bytes of a chunk, and then the end of the line.
+    Chunk(Int),
+    /// Everything until the other side ends the connection.
+    UntilEnd,
+}
+
+pub(crate) struct Wire {
+    pub(crate) stream: ByteStream,
+    pub(crate) limits: Limits,
+    /// The bytes that came. Those before `at` are used.
+    data: Bytes,
+    at: Int,
+    pub(crate) rest: Rest,
+    /// The bytes of the body until now.
+    total: Int,
+    /// The client waits for `100 Continue` before it sends the body.
+    pub(crate) expects: Bool,
+}
+
+/// The first line and the headers of a message.
+pub(crate) struct Head {
+    /// A request: the method. A response: empty.
+    pub(crate) method: String,
+    /// A request: the target. A response: empty.
+    pub(crate) target: String,
+    /// A response: the status. A request: 0.
+    pub(crate) status: Int,
+    pub(crate) is_http_1_0: Bool,
+    pub(crate) fields: Fields,
+}
+
+/// The headers, and what those say that belong to the connection.
+pub(crate) struct Fields {
+    pub(crate) headers: Headers,
+    /// `content-length`, or -1.
+    pub(crate) length: Int,
+    pub(crate) is_chunked: Bool,
+    pub(crate) hosts: Int,
+    pub(crate) has_close: Bool,
+    pub(crate) has_keep_alive: Bool,
+    pub(crate) has_expect: Bool,
+    pub(crate) wants_continue: Bool,
+}
+
+/// A line in `Wire.data`, without its end.
+struct Line {
+    from: Int,
+    to: Int,
+    /// A byte of the line is not ASCII.
+    is_wide: Bool,
+}
+
+const READ_BYTES: Int = 4096;
+
+const PART_BYTES: Int = 65536;
+
+const CHUNK_LINE_BYTES: Int = 1024;
+
+pub(crate) fn new_wire(stream: ByteStream, limits: Limits) -> Wire {
+    Wire {
+        stream: stream,
+        limits: limits,
+        data: bytes.empty(),
+        at: 0,
+        rest: Done(),
+        total: 0,
+        expects: false,
+    }
+}
+
+/// Two texts of bytes, one after the other. An f-string copies both at once, and
+/// `bytes.concat` copies single bytes.
+fn joined(left: Bytes, right: Bytes) -> Bytes {
+    bytes.from_string(f"{left.data}{right.data}")
+}
+
+/// The bytes from `from` to before `to`.
+fn cut(data: Bytes, from: Int, to: Int) -> Bytes {
+    bytes.from_string(bytes.byte_substring(data.data, from, to))
+}
+
+impl Wire {
+    /// The bytes that came and are not used.
+    pub(crate) fn waiting(&mut self) -> Int {
+        bytes.byte_len(self.data) - self.at
+    }
+
+    /// Waits for more bytes and puts them after those that are not used.
+    fn more(&mut self, deadline: Int) -> Result[(), HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        let left = deadline - time.monotonic_ms();
+        if left <= 0 {
+            return Err(Timeout());
+        };
+        let part = tls.byte_stream_recv(self.stream, READ_BYTES, left).map_err(http.from_stream)?;
+        self.keep(part);
+        Ok(())
+    }
+
+    fn keep(&mut self, part: Bytes) -> () {
+        let size = bytes.byte_len(self.data);
+        self.data = if self.at == size {
+            part
+        } else {
+            joined(cut(self.data, self.at, size), part)
+        };
+        self.at = 0;
+    }
+
+    /// Waits for the first byte of the next message, for at most `wait_ms`. `false` when no
+    /// byte came. Empty lines before a message do not count.
+    pub(crate) fn wait_first(&mut self, wait_ms: Int) -> Result[Bool, HttpError] effects { net } {
+        loop {
+            let size = bytes.byte_len(self.data);
+            while self.at + 1 < size
+                && self.data[self.at] == 13u8
+                && self.data[self.at + 1] == 10u8
+            {
+                self.at = self.at + 2;
+            };
+            if self.at < size && !(self.at + 1 == size && self.data[self.at] == 13u8) {
+                return Ok(true);
+            };
+            match tls.byte_stream_recv(self.stream, READ_BYTES, wait_ms) {
+                Ok(part) => self.keep(part),
+                Err(problem) => {
+                    let error = http.from_stream(problem);
+                    return match error {
+                        Timeout => Ok(false),
+                        _ => Err(error),
+                    };
+                },
+            };
+        }
+    }
+
+    /// The next line. It has at most `limit` bytes, and no control characters except the
+    /// tabulator. Only `\r\n` ends a line.
+    fn line(&mut self, limit: Int, too_long: HttpError, deadline: Int) -> Result[Line, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        let mut seen = 0;
+        let mut is_wide = false;
+        loop {
+            let data = self.data;
+            let size = bytes.byte_len(data);
+            let mut i = self.at + seen;
+            while i < size {
+                let byte = data[i];
+                if byte < 32u8 {
+                    if byte == 13u8 {
+                        if i + 1 == size {
+                            break;
+                        };
+                        if data[i + 1] != 10u8 {
+                            return Err(InvalidMessage("a carriage return without a line feed"));
+                        };
+                        let from = self.at;
+                        self.at = i + 2;
+                        return Ok(Line {from: from, to: i, is_wide: is_wide});
+                    };
+                    if byte == 10u8 {
+                        return Err(InvalidMessage("a line feed without a carriage return"));
+                    };
+                    if byte != 9u8 {
+                        return Err(InvalidMessage("a control character in the head"));
+                    };
+                } else if byte >= 127u8 {
+                    if byte == 127u8 {
+                        return Err(InvalidMessage("a control character in the head"));
+                    };
+                    is_wide = true;
+                };
+                i = i + 1;
+                if i - self.at > limit {
+                    return Err(too_long);
+                };
+            };
+            seen = i - self.at;
+            self.more(deadline)?;
+        }
+    }
+
+    /// The head of a request. The first byte is there already.
+    pub(crate) fn request_head(&mut self, deadline: Int) -> Result[Head, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        let line = self.line(self.limits.line_bytes, LineTooLong(), deadline)?;
+        let data = self.data;
+        let mut i = line.from;
+        while i < line.to && is_token(data[i]) {
+            i = i + 1;
+        };
+        if i == line.from || i == line.to || data[i] != 32u8 {
+            return Err(InvalidMessage("the method is not valid"));
+        };
+        let method = bytes.byte_substring(data.data, line.from, i);
+        let start = i + 1;
+        i = start;
+        while i < line.to && data[i] > 32u8 && data[i] < 127u8 && data[i] != 35u8 {
+            i = i + 1;
+        };
+        if i == start || i == line.to || data[i] != 32u8 {
+            return Err(InvalidMessage("the target is not valid"));
+        };
+        let target = bytes.byte_substring(data.data, start, i);
+        let is_http_1_0 = is_old(bytes.byte_substring(data.data, i + 1, line.to))?;
+        let mut fields = self.fields(deadline)?;
+        if fields.hosts > 1 || (fields.hosts == 0 && !is_http_1_0) {
+            return Err(InvalidMessage("a request has one header 'host'"));
+        };
+        if is_http_1_0 && fields.is_chunked {
+            return Err(InvalidMessage("HTTP/1.0 has no 'transfer-encoding'"));
+        };
+        self.rest = if fields.is_chunked {
+            ChunkSize()
+        } else if fields.length > 0 {
+            Length(fields.length)
+        } else {
+            Done()
+        };
+        self.total = 0;
+        self.expects = fields.wants_continue && !is_http_1_0;
+        let inner = inner_target(method, target, &mut fields.headers)?;
+        Ok(Head {
+            method: method,
+            target: inner,
+            status: 0,
+            is_http_1_0: is_http_1_0,
+            fields: fields,
+        })
+    }
+
+    /// The head of the answer to a request with this method.
+    pub(crate) fn response_head(&mut self, method: String, deadline: Int) -> Result[Head, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        let line = self.line(self.limits.line_bytes, LineTooLong(), deadline)?;
+        let data = self.data;
+        if line.to - line.from < 12 || data[line.from + 8] != 32u8 {
+            return Err(InvalidMessage("the first line of the answer is not valid"));
+        };
+        let is_http_1_0 = is_old(bytes.byte_substring(data.data, line.from, line.from + 8))?;
+        let mut status = 0;
+        for i in line.from + 9..line.from + 12 {
+            let digit = data[i] as Int - 48;
+            if digit < 0 || digit > 9 {
+                return Err(InvalidMessage("the status is not a number"));
+            };
+            status = status * 10 + digit;
+        };
+        if status < 100
+            || status > 599
+            || (line.to - line.from > 12 && data[line.from + 12] != 32u8)
+        {
+            return Err(InvalidMessage("the status is not valid"));
+        };
+        let fields = self.fields(deadline)?;
+        let has_body = method != "HEAD" && status >= 200 && status != 204 && status != 304;
+        self.rest = if !has_body {
+            Done()
+        } else if fields.is_chunked {
+            ChunkSize()
+        } else if fields.length == 0 {
+            Done()
+        } else if fields.length > 0 {
+            Length(fields.length)
+        } else {
+            UntilEnd()
+        };
+        self.total = 0;
+        self.expects = false;
+        Ok(Head {
+            method: "",
+            target: "",
+            status: status,
+            is_http_1_0: is_http_1_0,
+            fields: fields,
+        })
+    }
+
+    /// The headers until the empty line.
+    fn fields(&mut self, deadline: Int) -> Result[Fields, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        let mut out = Fields {
+            headers: http.new_headers(),
+            length: -1,
+            is_chunked: false,
+            hosts: 0,
+            has_close: false,
+            has_keep_alive: false,
+            has_expect: false,
+            wants_continue: false,
+        };
+        let mut left = self.limits.head_bytes;
+        loop {
+            let line = self.line(left, HeadTooLarge(), deadline)?;
+            if line.from == line.to {
+                break;
+            };
+            left = left - (line.to - line.from) - 2;
+            if left < 0 || out.headers.len() == self.limits.header_count {
+                return Err(HeadTooLarge());
+            };
+            let data = self.data;
+            let mut colon = line.from;
+            while colon < line.to && is_token(data[colon]) {
+                colon = colon + 1;
+            };
+            if colon == line.from || colon == line.to || data[colon] != 58u8 {
+                return Err(InvalidMessage("the name of a header is not valid"));
+            };
+            let mut from = colon + 1;
+            let mut to = line.to;
+            while from < to && is_blank(data[from]) {
+                from = from + 1;
+            };
+            while to > from && is_blank(data[to - 1]) {
+                to = to - 1;
+            };
+            let name = bytes.byte_substring(data.data, line.from, colon);
+            let value = bytes.byte_substring(data.data, from, to);
+            if line.is_wide && !bytes.is_valid_utf8(bytes.from_string(value)) {
+                return Err(InvalidMessage("a header is not UTF-8"));
+            };
+            note_field(&mut out, name, value)?;
+            out.headers.add(name, value);
+        };
+        if out.is_chunked && out.length >= 0 {
+            return Err(InvalidMessage("'content-length' and 'transfer-encoding' in one message"));
+        };
+        if out.length > self.limits.body_bytes {
+            return Err(BodyTooLarge());
+        };
+        Ok(out)
+    }
+
+    /// The next part of the body with at most `max_bytes`. An empty part is the end.
+    pub(crate) fn part(&mut self, max_bytes: Int, deadline: Int) -> Result[Bytes, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        loop {
+            match self.rest {
+                Done => {
+                    return Ok(bytes.empty());
+                },
+                Length(left) => {
+                    let part = self.take(least(left, max_bytes), deadline)?;
+                    let after = left - bytes.byte_len(part);
+                    self.rest = if after == 0 {
+                        Done()
+                    } else {
+                        Length(after)
+                    };
+                    return Ok(part);
+                },
+                ChunkSize => {
+                    let size = self.chunk_size(deadline)?;
+                    if size == 0 {
+                        let _ = self.fields(deadline)?;
+                        self.rest = Done();
+                    } else {
+                        self.total = self.total + size;
+                        if self.total > self.limits.body_bytes {
+                            return Err(BodyTooLarge());
+                        };
+                        self.rest = Chunk(size);
+                    };
+                },
+                Chunk(left) => {
+                    let part = self.take(least(left, max_bytes), deadline)?;
+                    let after = left - bytes.byte_len(part);
+                    if after == 0 {
+                        let _ = self.line(
+                            0,
+                            InvalidMessage("a chunk is longer than its size"),
+                            deadline,
+                        )?;
+                        self.rest = ChunkSize();
+                    } else {
+                        self.rest = Chunk(after);
+                    };
+                    return Ok(part);
+                },
+                UntilEnd => {
+                    match self.take(max_bytes, deadline) {
+                        Ok(part) => {
+                            self.total = self.total + bytes.byte_len(part);
+                            return if self.total > self.limits.body_bytes {
+                                Err(BodyTooLarge())
+                            } else {
+                                Ok(part)
+                            };
+                        },
+                        Err(ConnectionClosed) => {
+                            self.rest = Done();
+                        },
+                        Err(error) => {
+                            return Err(error);
+                        },
+                    };
+                },
+            };
+        }
+    }
+
+    /// The rest of the body.
+    pub(crate) fn whole(&mut self, deadline: Int) -> Result[Bytes, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        // A client can send chunks of one byte. Small parts become one part from time to
+        // time, so they do not need many times the memory of the body.
+        let mut large: Vec[String] = vec.new_vec();
+        let mut small: Vec[String] = vec.new_vec();
+        loop {
+            let part = self.part(PART_BYTES, deadline)?;
+            if bytes.is_empty(part) {
+                break;
+            };
+            small = vec.push(small, part.data);
+            if small.len() == 1024 {
+                large = vec.push(large, string.join(small, ""));
+                small = vec.new_vec();
+            };
+        };
+        if large.is_empty() && small.len() == 1 {
+            return Ok(bytes.from_string(small[0]));
+        };
+        Ok(bytes.from_string(string.join(vec.append(large, small), "")))
+    }
+
+    /// Between 1 and `max_bytes` bytes.
+    fn take(&mut self, max_bytes: Int, deadline: Int) -> Result[Bytes, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        if self.waiting() == 0 {
+            if self.expects {
+                self.expects = false;
+                self.send(bytes.from_string("HTTP/1.1 100 Continue\r\n\r\n"), 10000)?;
+            };
+            let left = deadline - time.monotonic_ms();
+            if left <= 0 {
+                return Err(Timeout());
+            };
+            return tls.byte_stream_recv(self.stream, least(max_bytes, PART_BYTES), left).map_err(
+                http.from_stream,
+            );
+        };
+        self.expects = false;
+        let size = bytes.byte_len(self.data);
+        let from = self.at;
+        let to = least(size, from + max_bytes);
+        let part = if from == 0 && to == size {
+            self.data
+        } else {
+            cut(self.data, from, to)
+        };
+        if to == size {
+            self.data = bytes.empty();
+            self.at = 0;
+        } else {
+            self.at = to;
+        };
+        Ok(part)
+    }
+
+    /// The size in the line before a chunk. What comes after a `;` has no meaning here.
+    fn chunk_size(&mut self, deadline: Int) -> Result[Int, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        if self.expects && self.waiting() == 0 {
+            self.expects = false;
+            self.send(bytes.from_string("HTTP/1.1 100 Continue\r\n\r\n"), 10000)?;
+        };
+        let line = self.line(
+            CHUNK_LINE_BYTES,
+            InvalidMessage("the line of a chunk is too long"),
+            deadline,
+        )?;
+        let data = self.data;
+        let mut size = 0;
+        let mut i = line.from;
+        while i < line.to {
+            let Some(digit) = http.hex_digit(data[i]) else {
+                break;
+            };
+            if i - line.from == 15 {
+                return Err(InvalidMessage("the size of a chunk is too large"));
+            };
+            size = size * 16 + digit;
+            i = i + 1;
+        };
+        if i == line.from {
+            return Err(InvalidMessage("the size of a chunk is not valid"));
+        };
+        while i < line.to && is_blank(data[i]) {
+            i = i + 1;
+        };
+        if i < line.to && data[i] != 59u8 {
+            return Err(InvalidMessage("the size of a chunk is not valid"));
+        };
+        Ok(size)
+    }
+
+    /// Sends all bytes. Each part of 64 KiB has `timeout_ms`.
+    pub(crate) fn send(&mut self, payload: Bytes, timeout_ms: Int) -> Result[(), HttpError]
+        effects { net }
+    {
+        let size = bytes.byte_len(payload);
+        let mut from = 0;
+        while from < size {
+            let to = least(size, from + PART_BYTES);
+            let part = if from == 0 && to == size {
+                payload
+            } else {
+                cut(payload, from, to)
+            };
+            let _ = tls.byte_stream_send_timeout(self.stream, part, timeout_ms).map_err(
+                http.from_stream,
+            )?;
+            from = to;
+        };
+        Ok(())
+    }
+
+    /// Ends the own side and reads what the other side still sends, for a short time.
+    /// Without this, the system can throw the last answer away together with the bytes that
+    /// nobody read.
+    pub(crate) fn end_softly(&mut self) -> () effects { net, time } capabilities { time } {
+        end_own_side(self.stream);
+        let deadline = time.monotonic_ms() + 1000;
+        let mut dropped = 0;
+        while dropped < 1048576 {
+            let left = deadline - time.monotonic_ms();
+            if left <= 0 {
+                break;
+            };
+            match tls.byte_stream_recv(self.stream, PART_BYTES, left) {
+                Ok(part) => {
+                    dropped = dropped + bytes.byte_len(part);
+                },
+                Err(_) => {
+                    break;
+                },
+            };
+        };
+    }
+}
+
+fn end_own_side(stream: ByteStream) -> () effects { net } {
+    match stream {
+        Tcp(plain) => {
+            let _ = net.tcp_shutdown_write(plain);
+        },
+        Tls(_) => (),
+    }
+}
+
+fn least(left: Int, right: Int) -> Int {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+/// What a header says about the connection and the body.
+fn note_field(out: RefMut[Fields], name: String, value: String) -> Result[(), HttpError] {
+    match name.len() {
+        4 => {
+            if http.same_name(name, "host") {
+                out.hosts = out.hosts + 1;
+                if !is_host(value) {
+                    return Err(InvalidMessage("the header 'host' is not valid"));
+                };
+            };
+        },
+        6 => {
+            if http.same_name(name, "expect") {
+                out.has_expect = true;
+                out.wants_continue = string.to_lower(value) == "100-continue";
+            };
+        },
+        10 => {
+            if http.same_name(name, "connection") {
+                for word in string.split(string.to_lower(value), ",") {
+                    let clear = string.trim(word);
+                    if clear == "close" {
+                        out.has_close = true;
+                    } else if clear == "keep-alive" {
+                        out.has_keep_alive = true;
+                    };
+                };
+            };
+        },
+        14 => {
+            if http.same_name(name, "content-length") {
+                if out.length >= 0 {
+                    return Err(InvalidMessage("two headers 'content-length'"));
+                };
+                out.length = whole_number(value)?;
+            };
+        },
+        17 => {
+            if http.same_name(name, "transfer-encoding") {
+                if out.is_chunked {
+                    return Err(InvalidMessage("two headers 'transfer-encoding'"));
+                };
+                if string.to_lower(value) != "chunked" {
+                    return Err(UnsupportedEncoding());
+                };
+                out.is_chunked = true;
+            };
+        },
+        _ => (),
+    };
+    Ok(())
+}
+
+/// A number with digits only.
+fn whole_number(text: String) -> Result[Int, HttpError] {
+    let data = bytes.from_string(text);
+    let size = text.len();
+    if size == 0 || size > 18 {
+        return Err(InvalidMessage("the header 'content-length' is not valid"));
+    };
+    let mut out = 0;
+    for i in 0..size {
+        let digit = data[i] as Int - 48;
+        if digit < 0 || digit > 9 {
+            return Err(InvalidMessage("the header 'content-length' is not valid"));
+        };
+        out = out * 10 + digit;
+    };
+    Ok(out)
+}
+
+/// `Ok(true)` for HTTP/1.0, `Ok(false)` for HTTP/1.1.
+fn is_old(version: String) -> Result[Bool, HttpError] {
+    if version == "HTTP/1.1" {
+        Ok(false)
+    } else if version == "HTTP/1.0" {
+        Ok(true)
+    } else if is_version(version) {
+        Err(UnsupportedVersion())
+    } else {
+        Err(InvalidMessage("the version is not valid"))
+    }
+}
+
+/// True for `HTTP/`, a digit, a point and a digit.
+fn is_version(text: String) -> Bool {
+    if text.len() != 8 || !string.starts_with(text, "HTTP/") {
+        return false;
+    };
+    let data = bytes.from_string(text);
+    is_digit(data[5]) && data[6] == 46u8 && is_digit(data[7])
+}
+
+fn is_digit(byte: UInt8) -> Bool {
+    48u8 <= byte && byte <= 57u8
+}
+
+/// The path and the query of the target. A target can be `http://host/path` too. Then its
+/// host is the one that counts, and it replaces the header `host`.
+fn inner_target(
+    method: String,
+    target: String,
+    headers: RefMut[Headers],
+) -> Result[String, HttpError] {
+    if string.starts_with(target, "/") {
+        return Ok(target);
+    };
+    if target == "*" && method == "OPTIONS" {
+        return Ok(target);
+    };
+    let lower = string.to_lower(target);
+    let skip = if string.starts_with(lower, "http://") {
+        7
+    } else if string.starts_with(lower, "https://") {
+        8
+    } else {
+        return Err(InvalidMessage("the target is not a path"));
+    };
+    let data = bytes.from_string(target);
+    let size = target.len();
+    let mut end = skip;
+    while end < size && data[end] != 47u8 && data[end] != 63u8 {
+        end = end + 1;
+    };
+    let host = bytes.byte_substring(target, skip, end);
+    if host.is_empty() || !is_host(host) {
+        return Err(InvalidMessage("the host of the target is not valid"));
+    };
+    headers.set("host", host);
+    let rest = bytes.byte_substring(target, end, size);
+    Ok(if string.starts_with(rest, "/") {
+        rest
+    } else {
+        f"/{rest}"
+    })
+}
+
+/// A host and perhaps a port. It can be empty.
+fn is_host(text: String) -> Bool {
+    let data = bytes.from_string(text);
+    for i in 0..text.len() {
+        let code = data[i] as Int;
+        // Not allowed: blanks, `"`, `#`, `,`, `/`, `<`, `>`, `?`, `@`, `\`, `^`, `` ` ``, `{`, `|`, `}`.
+        if code <= 32
+            || code >= 123 && code != 126
+            || code == 34
+            || code == 35
+            || code == 44
+            || code == 47
+            || code == 60
+            || code >= 62 && code <= 64
+            || code == 92
+            || code == 94
+            || code == 96
+        {
+            return false;
+        };
+    };
+    true
+}
+
+fn is_blank(byte: UInt8) -> Bool {
+    byte == 32u8 || byte == 9u8
+}
+
+/// True for the characters of a method and of the name of a header.
+pub(crate) fn is_token(byte: UInt8) -> Bool {
+    let code = byte as Int;
+    if code >= 94 {
+        // `^`, `_`, `` ` ``, small letters, `|` and `~`.
+        code <= 122 || code == 124 || code == 126
+    } else if code >= 65 {
+        code <= 90
+    } else if code >= 48 {
+        code <= 57
+    } else {
+        // `!`, `#`, `$`, `%`, `&`, `'`, `*`, `+`, `-` and `.`.
+        code == 45
+            || code == 33
+            || code >= 35 && code <= 39
+            || code == 42
+            || code == 43
+            || code == 46
+    }
+}
+
+fn is_token_text(text: String) -> Bool {
+    let data = bytes.from_string(text);
+    for i in 0..text.len() {
+        if !is_token(data[i]) {
+            return false;
+        };
+    };
+    !text.is_empty()
+}
+
+/// The lines of the headers for a message to send. An error when a name or a value would
+/// not arrive as one header, or when it says something about the length of the body.
+pub(crate) fn header_lines(headers: Headers) -> Result[String, HttpError] {
+    let mut out = "";
+    for item in headers.list() {
+        if !is_token_text(item.name) {
+            return Err(InvalidMessage(f"the name of the header '{item.name}' is not valid"));
+        };
+        let size = item.name.len();
+        if size == 14 && http.same_name(item.name, "content-length")
+            || size == 17 && http.same_name(item.name, "transfer-encoding")
+        {
+            return Err(InvalidMessage(f"the package writes the header '{item.name}' itself"));
+        };
+        let data = bytes.from_string(item.value);
+        for i in 0..item.value.len() {
+            let byte = data[i];
+            if byte < 32u8 && byte != 9u8 || byte == 127u8 {
+                return Err(InvalidMessage(
+                    f"the value of the header '{item.name}' has a control character",
+                ));
+            };
+        };
+        out = f"{out}{item.name}: {item.value}\r\n";
+    };
+    Ok(out)
+}
+
+/// True when a header `connection` says that the connection ends after this message.
+pub(crate) fn says_close(headers: Headers) -> Bool {
+    for value in headers.all("connection") {
+        for word in string.split(string.to_lower(value), ",") {
+            if string.trim(word) == "close" {
+                return true;
+            };
+        };
+    };
+    false
+}
+
+/// The first line of a request. An error when a server could read it in another way.
+pub(crate) fn request_line(request: Request) -> Result[String, HttpError] {
+    if !is_token_text(request.method) {
+        return Err(InvalidMessage("the method is not valid"));
+    };
+    let target = if request.query.is_empty() {
+        request.path
+    } else {
+        f"{request.path}?{request.query}"
+    };
+    if !string.starts_with(target, "/") && target != "*" {
+        return Err(InvalidMessage("the path does not begin with '/'"));
+    };
+    let data = bytes.from_string(target);
+    for i in 0..target.len() {
+        let byte = data[i];
+        if byte <= 32u8 || byte >= 127u8 || byte == 35u8 {
+            return Err(InvalidMessage(
+                "the path or the query has a character that has to be written as %..",
+            ));
+        };
+    };
+    Ok(f"{request.method} {target} HTTP/1.1\r\n")
+}
+
+/// One chunk of a body.
+pub(crate) fn chunk(part: Bytes) -> Bytes {
+    bytes.from_string(f"{hex(bytes.byte_len(part))}\r\n{part.data}\r\n")
+}
+
+fn hex(value: Int) -> String {
+    let digits = "0123456789abcdef";
+    let mut left = value;
+    let mut out = "";
+    loop {
+        let digit = left % 16;
+        out = f"{bytes.byte_substring(digits, digit, digit + 1)}{out}";
+        left = left / 16;
+        if left == 0 {
+            return out;
+        };
+    }
+}

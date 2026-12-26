@@ -1,0 +1,897 @@
+/// A server for HTTP/1.1.
+///
+/// Each connection has a task of its own, so a slow client does not hold the others.
+module http.server;
+
+import http;
+import http.wire;
+import std.bytes;
+import std.concurrent;
+import std.io;
+import std.net;
+import std.option;
+import std.panic;
+import std.result;
+import std.time;
+import std.tls;
+
+/// A flag that ends `serve`. Each copy is the same flag, so another task can hold one.
+pub struct Stop {
+    flag: AtomicBool,
+}
+
+/// A flag that is not set.
+pub fn new_stop() -> Result[Stop, HttpError] effects { concurrency } capabilities { concurrency } {
+    match try_atomic_bool(false) {
+        Ok(flag) => Ok(Stop {flag: flag}),
+        Err(_) => Err(System("the system gives no flag")),
+    }
+}
+
+impl Stop {
+    /// Ends the server: it takes no new connection, and each connection ends after the
+    /// request that runs.
+    pub fn stop(self: Stop) -> () effects { concurrency } {
+        atomic_store_bool(self.flag, true);
+    }
+
+    pub fn is_stopped(self: Stop) -> Bool effects { concurrency } {
+        atomic_load_bool(self.flag)
+    }
+}
+
+/// The limits of a server. All times are in milliseconds.
+pub struct ServerConfig {
+    pub limits: Limits,
+    /// How many connections can be open at one time. More clients wait.
+    pub connections: Int,
+    /// How long a connection can be open without a request.
+    pub idle_ms: Int,
+    /// The time from the first byte of a request to the end of its head, and the time for
+    /// the handshake of TLS.
+    pub head_ms: Int,
+    /// How long the server waits for the bytes of one body, all waits together.
+    pub body_ms: Int,
+    /// The time that a client has to take 64 KiB of an answer.
+    pub write_ms: Int,
+    /// How long `serve` waits for the requests that run after `stop`.
+    pub stop_ms: Int,
+    /// The flag that ends the server. Without one it runs until the listener has an error.
+    pub stop: Option[Stop],
+}
+
+/// `http.default_limits`, 1024 connections, 60 s without a request, 10 s for a head,
+/// 30 s for a body and for each part of an answer, and 10 s at the end.
+pub fn default_config() -> ServerConfig {
+    ServerConfig {
+        limits: http.default_limits(),
+        connections: 1024,
+        idle_ms: 60000,
+        head_ms: 10000,
+        body_ms: 30000,
+        write_ms: 30000,
+        stop_ms: 10000,
+        stop: None,
+    }
+}
+
+/// How much of the answer the server sent.
+enum Answer {
+    Waiting,
+    /// A body with a known length. So many bytes are missing.
+    Sized(Int),
+    Chunked,
+    /// The end of the connection is the end of the body.
+    UntilEnd,
+    Complete,
+}
+
+/// How often a connection without a request looks at the flag of `Stop`.
+const IDLE_SLICE_MS: Int = 1000;
+
+/// How often the server looks at the flag while no client comes.
+const ACCEPT_SLICE_MS: Int = 250;
+
+/// How often the server looks for the end of a connection when all are taken, or after
+/// `stop`.
+const FULL_WAIT_MS: Int = 5;
+
+/// The rest of a body that the server reads itself when a handler left it.
+const REST_BYTES: Int = 65536;
+
+struct Connection {
+    wire: Wire,
+    config: ServerConfig,
+    peer: String,
+    answer: Answer,
+    is_head_request: Bool,
+    is_http_1_0: Bool,
+    /// The connection stays open after this answer.
+    is_kept: Bool,
+    /// The number of the request that runs.
+    turn: Int,
+    /// The time that is left to wait for the body.
+    body_ms: Int,
+    /// The error of the body, for the answer.
+    broken: Option[HttpError],
+}
+
+fn new_connection(stream: ByteStream, peer: String, config: ServerConfig) -> Connection {
+    Connection {
+        wire: wire.new_wire(stream, config.limits),
+        config: config,
+        peer: peer,
+        answer: Complete(),
+        is_head_request: false,
+        is_http_1_0: false,
+        is_kept: true,
+        turn: 0,
+        body_ms: 0,
+        broken: None,
+    }
+}
+
+/// The status for a request that the server refuses, or `None` when an answer is useless.
+fn status_of(error: HttpError) -> Option[Int] {
+    match error {
+        InvalidMessage(_) => Some(400),
+        UnsupportedVersion => Some(505),
+        UnsupportedEncoding => Some(501),
+        LineTooLong => Some(414),
+        HeadTooLarge => Some(431),
+        BodyTooLarge => Some(413),
+        Timeout => Some(408),
+        ConnectionClosed => None,
+        WrongOrder(_) => None,
+        System(_) => None,
+    }
+}
+
+impl Connection {
+    fn is_stopped(&mut self) -> Bool effects { concurrency } {
+        match self.config.stop {
+            Some(stop) => stop.is_stopped(),
+            None => false,
+        }
+    }
+
+    /// The next request without its body. `None` when the client ended the connection, when
+    /// it was silent for too long, or when the server stops.
+    fn next(&mut self) -> Result[Option[Request], HttpError]
+        effects { concurrency, net, time }
+        capabilities { time }
+    {
+        let mut left = self.config.idle_ms;
+        loop {
+            if self.is_stopped() {
+                return Ok(None);
+            };
+            let slice = if left < IDLE_SLICE_MS {
+                left
+            } else {
+                IDLE_SLICE_MS
+            };
+            match self.wire.wait_first(slice) {
+                Ok(true) => {
+                    break;
+                },
+                Ok(false) => {
+                    left = left - slice;
+                    if left <= 0 {
+                        return Ok(None);
+                    };
+                },
+                Err(ConnectionClosed) => {
+                    return Ok(None);
+                },
+                Err(error) => {
+                    return Err(error);
+                },
+            };
+        };
+        self.turn = self.turn + 1;
+        self.answer = Waiting();
+        self.is_head_request = false;
+        self.is_kept = false;
+        self.broken = None;
+        self.body_ms = self.config.body_ms;
+        let head = match self.wire.request_head(time.monotonic_ms() + self.config.head_ms) {
+            Ok(head) => head,
+            Err(error) => {
+                self.refuse(error);
+                return Err(error);
+            },
+        };
+        self.is_head_request = head.method == "HEAD";
+        self.is_http_1_0 = head.is_http_1_0;
+        self.is_kept = !head.fields.has_close && (!head.is_http_1_0 || head.fields.has_keep_alive);
+        if head.fields.has_expect && !head.fields.wants_continue {
+            self.is_kept = false;
+            let _ = self.send(http.empty(417));
+            self.wire.end_softly();
+            return Err(InvalidMessage("the header 'expect' is not known"));
+        };
+        let (path, query) = http.split_target(head.target);
+        Ok(Some(Request {
+            method: head.method,
+            path: path,
+            query: query,
+            headers: head.fields.headers,
+            body: bytes.empty(),
+            is_http_1_0: head.is_http_1_0,
+        }))
+    }
+
+    /// Answers a request that the server cannot read, and ends the connection.
+    fn refuse(&mut self, error: HttpError) -> ()
+        effects { concurrency, net, time }
+        capabilities { time }
+    {
+        self.is_kept = false;
+        if let Some(status) = status_of(error) {
+            if self.send(http.empty(status)).is_ok() {
+                self.wire.end_softly();
+            };
+        };
+    }
+
+    /// The next bytes of the body. No bytes are the end.
+    fn read_part(&mut self, max_bytes: Int) -> Result[Bytes, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        let start = time.monotonic_ms();
+        let result = self.wire.part(max_bytes, start + self.body_ms);
+        self.after_read(start, result)
+    }
+
+    fn read_body(&mut self) -> Result[Bytes, HttpError]
+        effects { net, time }
+        capabilities { time }
+    {
+        if let Done = self.wire.rest {
+            return Ok(bytes.empty());
+        };
+        let start = time.monotonic_ms();
+        let result = self.wire.whole(start + self.body_ms);
+        self.after_read(start, result)
+    }
+
+    fn after_read(
+        &mut self,
+        start: Int,
+        result: Result[Bytes, HttpError],
+    ) -> Result[Bytes, HttpError] effects { time } capabilities { time } {
+        self.body_ms = self.body_ms - (time.monotonic_ms() - start);
+        if let Err(error) = result {
+            self.broken = Some(error);
+            self.is_kept = false;
+        };
+        result
+    }
+
+    /// Decides before an answer whether the connection can stay open after it.
+    fn check_kept(&mut self, headers: Headers) -> () effects { concurrency } {
+        let is_left = match self.wire.rest {
+            Done => false,
+            Length(left) => self.wire.expects || left > REST_BYTES,
+            _ => self.wire.expects,
+        };
+        if is_left || self.is_stopped() || wire.says_close(headers) {
+            self.is_kept = false;
+        };
+    }
+
+    /// The head of an answer. `length` is -1 for a body with an unknown length.
+    fn head_text(&mut self, status: Int, headers: Headers, length: Int) -> Result[String, HttpError]
+        effects { concurrency }
+    {
+        if status < 200 || status > 599 {
+            return Err(InvalidMessage(f"{status} is not the status of an answer"));
+        };
+        let lines = wire.header_lines(headers)?;
+        self.check_kept(headers);
+        let framing = if status == 204 || status == 304 {
+            ""
+        } else if length >= 0 {
+            f"content-length: {length}\r\n"
+        } else if self.is_http_1_0 {
+            self.is_kept = false;
+            ""
+        } else {
+            "transfer-encoding: chunked\r\n"
+        };
+        let connection = if headers.get("connection").is_some() {
+            ""
+        } else if !self.is_kept {
+            "connection: close\r\n"
+        } else if self.is_http_1_0 {
+            "connection: keep-alive\r\n"
+        } else {
+            ""
+        };
+        Ok(f"HTTP/1.1 {status} {http.reason(status)}\r\n{lines}{framing}{connection}\r\n")
+    }
+
+    /// Sends a complete answer.
+    fn send(&mut self, response: Response) -> Result[(), HttpError] effects { concurrency, net } {
+        if let Waiting = self.answer {
+            let head = self.head_text(
+                response.status,
+                response.headers,
+                bytes.byte_len(response.body),
+            )?;
+            let has_body = !self.is_head_request
+                && response.status != 204
+                && response.status != 304;
+            let payload = if has_body {
+                f"{head}{response.body.data}"
+            } else {
+                head
+            };
+            self.write(bytes.from_string(payload), Complete())
+        } else {
+            Err(WrongOrder("the request has an answer already"))
+        }
+    }
+
+    /// Sends the head of an answer whose body comes in parts.
+    fn start(&mut self, status: Int, headers: Headers, length: Option[Int]) -> Result[(), HttpError]
+        effects { concurrency, net }
+    {
+        if let Waiting = self.answer {
+            let size = length.unwrap_or(-1);
+            if size < -1 || (size == -1 && length.is_some()) {
+                return Err(InvalidMessage("the length of a body is not negative"));
+            };
+            let head = self.head_text(status, headers, size)?;
+            let next = if status == 204 || status == 304 {
+                Sized(0)
+            } else if size >= 0 {
+                Sized(size)
+            } else if self.is_http_1_0 {
+                UntilEnd()
+            } else {
+                Chunked()
+            };
+            self.write(bytes.from_string(head), next)
+        } else {
+            Err(WrongOrder("the request has an answer already"))
+        }
+    }
+
+    /// Sends a part of the body.
+    fn send_part(&mut self, part: Bytes) -> Result[(), HttpError] effects { net } {
+        let size = bytes.byte_len(part);
+        match self.answer {
+            Waiting => Err(WrongOrder("a part of a body before the head of the answer")),
+            Complete => Err(WrongOrder("a part of a body after the end of the answer")),
+            _ if size == 0 => Ok(()),
+            Sized(left) => {
+                if size > left {
+                    return Err(WrongOrder("the body is longer than the length in the head"));
+                };
+                self.write_body(part, Sized(left - size))
+            },
+            Chunked => self.write_body(wire.chunk(part), Chunked()),
+            UntilEnd => self.write_body(part, UntilEnd()),
+        }
+    }
+
+    /// Ends an answer whose body came in parts.
+    fn finish(&mut self) -> Result[(), HttpError] effects { net } {
+        match self.answer {
+            Waiting => Err(WrongOrder("the end of a body before the head of the answer")),
+            Complete => Err(WrongOrder("the answer is complete already")),
+            Sized(0) => {
+                self.answer = Complete();
+                Ok(())
+            },
+            Sized(left) => Err(WrongOrder(
+                f"the body is {left} bytes shorter than the length in the head",
+            )),
+            Chunked => self.write_body(bytes.from_string("0\r\n\r\n"), Complete()),
+            UntilEnd => {
+                self.answer = Complete();
+                Ok(())
+            },
+        }
+    }
+
+    fn write_body(&mut self, part: Bytes, next: Answer) -> Result[(), HttpError] effects { net } {
+        if self.is_head_request {
+            self.answer = next;
+            return Ok(());
+        };
+        self.write(part, next)
+    }
+
+    fn write(&mut self, payload: Bytes, next: Answer) -> Result[(), HttpError] effects { net } {
+        match self.wire.send(payload, self.config.write_ms) {
+            Ok(_) => {
+                self.answer = next;
+                Ok(())
+            },
+            Err(error) => {
+                // Nobody knows how much of the answer arrived.
+                self.answer = Complete();
+                self.is_kept = false;
+                Err(error)
+            },
+        }
+    }
+
+    /// Ends one request after the handler. `true` when the next one can come.
+    fn end_request(&mut self, has_panic: Bool) -> Bool
+        effects { concurrency, net, time }
+        capabilities { time }
+    {
+        // A copy of the `Exchange` that lives longer does not reach the next request.
+        self.turn = self.turn + 1;
+        match self.answer {
+            Waiting => {
+                let broken = self.broken;
+                if has_panic || broken.is_none() {
+                    self.is_kept = false;
+                    let _ = self.send(http.empty(500));
+                    self.wire.end_softly();
+                } else if let Some(error) = broken {
+                    self.refuse(error);
+                };
+                return false;
+            },
+            Complete => (),
+            // The client has to see that the answer is not complete, so the connection ends.
+            _ => {
+                return false;
+            },
+        };
+        if self.is_kept && !has_panic && self.skip_rest() {
+            return true;
+        };
+        if let Done = self.wire.rest {
+            if self.wire.waiting() == 0 {
+                return false;
+            };
+        };
+        self.wire.end_softly();
+        false
+    }
+
+    /// Reads a short rest of the body that the handler left.
+    fn skip_rest(&mut self) -> Bool effects { net, time } capabilities { time } {
+        let mut left = REST_BYTES;
+        loop {
+            if let Done = self.wire.rest {
+                return true;
+            };
+            match self.read_part(left) {
+                Ok(part) => {
+                    left = left - bytes.byte_len(part);
+                },
+                Err(_) => {
+                    return false;
+                },
+            };
+            if left <= 0 {
+                return false;
+            };
+        }
+    }
+}
+
+/// One request and the way to answer it in parts.
+///
+/// Each copy is the same exchange. After the handler returned, every method gives
+/// `WrongOrder`, so a copy in another task cannot disturb the next request.
+pub struct Exchange {
+    /// The request. Its body is empty: read it with `read_part` or `read_body`.
+    pub request: Request,
+    connection: Mutex[Connection],
+    turn: Int,
+}
+
+fn no_connection() -> HttpError {
+    WrongOrder("the request has ended")
+}
+
+impl Exchange {
+    /// The address of the client, for example `127.0.0.1:50123`.
+    pub fn peer_address(self: Exchange) -> String effects { concurrency } {
+        match lock(self.connection) {
+            Ok(guard) => guard.value.peer,
+            Err(_) => "",
+        }
+    }
+
+    /// The next bytes of the body, at most `max_bytes`. `None` after the last ones.
+    pub fn read_part(self: Exchange, max_bytes: Int) -> Result[Option[Bytes], HttpError]
+        effects { concurrency, net, time }
+        capabilities { time }
+    {
+        let Ok(held) = lock(self.connection) else {
+            return Err(no_connection());
+        };
+        let mut guard = held;
+        if guard.value.turn != self.turn {
+            return Err(no_connection());
+        };
+        if max_bytes < 1 {
+            return Err(WrongOrder("a part has at least one byte"));
+        };
+        let part = guard.value.read_part(max_bytes)?;
+        Ok(if bytes.is_empty(part) {
+            None
+        } else {
+            Some(part)
+        })
+    }
+
+    /// The rest of the body.
+    pub fn read_body(self: Exchange) -> Result[Bytes, HttpError]
+        effects { concurrency, net, time }
+        capabilities { time }
+    {
+        let Ok(held) = lock(self.connection) else {
+            return Err(no_connection());
+        };
+        let mut guard = held;
+        if guard.value.turn != self.turn {
+            return Err(no_connection());
+        };
+        guard.value.read_body()
+    }
+
+    /// Sends a complete answer.
+    pub fn send(self: Exchange, response: Response) -> Result[(), HttpError]
+        effects { concurrency, net }
+    {
+        let Ok(held) = lock(self.connection) else {
+            return Err(no_connection());
+        };
+        let mut guard = held;
+        if guard.value.turn != self.turn {
+            return Err(no_connection());
+        };
+        guard.value.send(response)
+    }
+
+    /// Sends the head of an answer. The body comes with `write`, and `finish` ends it.
+    /// With `Some(length)` the client knows the length before the body.
+    pub fn start(
+        self: Exchange,
+        status: Int,
+        headers: Headers,
+        length: Option[Int],
+    ) -> Result[(), HttpError] effects { concurrency, net } {
+        let Ok(held) = lock(self.connection) else {
+            return Err(no_connection());
+        };
+        let mut guard = held;
+        if guard.value.turn != self.turn {
+            return Err(no_connection());
+        };
+        guard.value.start(status, headers, length)
+    }
+
+    /// Sends a part of the body at once.
+    pub fn write(self: Exchange, part: Bytes) -> Result[(), HttpError]
+        effects { concurrency, net }
+    {
+        let Ok(held) = lock(self.connection) else {
+            return Err(no_connection());
+        };
+        let mut guard = held;
+        if guard.value.turn != self.turn {
+            return Err(no_connection());
+        };
+        guard.value.send_part(part)
+    }
+
+    /// Ends the answer. A handler that returns without it leaves an answer that is not
+    /// complete, and the client can see this.
+    pub fn finish(self: Exchange) -> Result[(), HttpError] effects { concurrency, net } {
+        let Ok(held) = lock(self.connection) else {
+            return Err(no_connection());
+        };
+        let mut guard = held;
+        if guard.value.turn != self.turn {
+            return Err(no_connection());
+        };
+        guard.value.finish()
+    }
+}
+
+/// Answers the requests of all clients. `handler` gets each request with its body.
+///
+/// `serve` returns after `config.stop`, or with an error when the listener does not work
+/// any more. When the handler panics, the client gets the status 500, and the server
+/// goes on.
+///
+/// ```aic
+/// let listener = net.tcp_listen("127.0.0.1:8080")?;
+/// server.serve(listener, server.default_config(), |request: Request| -> Response {
+///     http.text(200, f"hello {request.path}")
+/// })
+/// ```
+pub fn serve[effect E](
+    listener: TcpListener,
+    config: ServerConfig,
+    handler: Fn(Request) -> Response effects { panic, E },
+) -> Result[(), HttpError]
+    effects { concurrency, net, time, E }
+    capabilities { concurrency, time }
+{
+    accept_all(listener, config, |stream: TcpStream| -> () {
+        let _ = serve_connection(stream, config, handler);
+    })
+}
+
+/// `serve` over TLS. `tls_config` holds the certificate and the key of the server.
+pub fn serve_tls[effect E](
+    listener: TcpListener,
+    config: ServerConfig,
+    tls_config: TlsConfig,
+    handler: Fn(Request) -> Response effects { panic, E },
+) -> Result[(), HttpError]
+    effects { concurrency, net, time, E }
+    capabilities { concurrency, time }
+{
+    accept_all(listener, config, |stream: TcpStream| -> () {
+        let peer = net.tcp_peer_addr(stream).unwrap_or("");
+        let _ = net.tcp_set_nodelay(stream, true);
+        if let Ok(secure) = tls.tls_accept_stream(stream, tls_config, config.head_ms) {
+            let _ = run_requests(
+                new_connection(tls.byte_stream_from_tls(secure), peer, config),
+                handler,
+            );
+        };
+    })
+}
+
+/// Answers the requests of all clients. `handler` reads the body and writes the answer
+/// itself, in parts when it wants to. See `Exchange`.
+///
+/// A handler that returns without an answer gives the status 500, or the status for the
+/// error that the body had.
+pub fn serve_exchanges[effect E](
+    listener: TcpListener,
+    config: ServerConfig,
+    handler: Fn(Exchange) -> () effects { panic, E },
+) -> Result[(), HttpError]
+    effects { concurrency, net, time, E }
+    capabilities { concurrency, time }
+{
+    accept_all(listener, config, |stream: TcpStream| -> () {
+        let peer = net.tcp_peer_addr(stream).unwrap_or("");
+        let _ = net.tcp_set_nodelay(stream, true);
+        let _ = run_exchanges(
+            new_connection(tls.byte_stream_from_tcp(stream), peer, config),
+            handler,
+        );
+    })
+}
+
+/// `serve_exchanges` over TLS.
+pub fn serve_exchanges_tls[effect E](
+    listener: TcpListener,
+    config: ServerConfig,
+    tls_config: TlsConfig,
+    handler: Fn(Exchange) -> () effects { panic, E },
+) -> Result[(), HttpError]
+    effects { concurrency, net, time, E }
+    capabilities { concurrency, time }
+{
+    accept_all(listener, config, |stream: TcpStream| -> () {
+        let peer = net.tcp_peer_addr(stream).unwrap_or("");
+        let _ = net.tcp_set_nodelay(stream, true);
+        if let Ok(secure) = tls.tls_accept_stream(stream, tls_config, config.head_ms) {
+            let _ = run_exchanges(
+                new_connection(tls.byte_stream_from_tls(secure), peer, config),
+                handler,
+            );
+        };
+    })
+}
+
+/// Answers the requests of one client that the program accepted itself. Returns the number
+/// of requests, or the error that ended the connection. A client that got an answer to
+/// each request and went away is no error.
+pub fn serve_connection[effect E](
+    stream: TcpStream,
+    config: ServerConfig,
+    handler: Fn(Request) -> Response effects { panic, E },
+) -> Result[Int, HttpError] effects { concurrency, net, time, E } capabilities { time } {
+    let _ = net.tcp_set_nodelay(stream, true);
+    run_requests(new_connection(tls.byte_stream_from_tcp(stream), "", config), handler)
+}
+
+fn run_requests[effect E](
+    new: Connection,
+    handler: Fn(Request) -> Response effects { panic, E },
+) -> Result[Int, HttpError] effects { concurrency, net, time, E } capabilities { time } {
+    let mut connection = new;
+    let mut count = 0;
+    loop {
+        let Some(head) = connection.next()? else {
+            return Ok(count);
+        };
+        let body = match connection.read_body() {
+            Ok(body) => body,
+            Err(error) => {
+                connection.refuse(error);
+                return Err(error);
+            },
+        };
+        let mut request = head;
+        request.body = body;
+        count = count + 1;
+        let answer = panic.catch(|| -> Response {
+            checked(handler(request))
+        });
+        let has_panic = answer.is_err();
+        if let Ok(response) = answer {
+            connection.send(response)?;
+        };
+        if !connection.end_request(has_panic) {
+            return Ok(count);
+        };
+    }
+}
+
+/// The answer of a handler, or a panic when it cannot be sent. So the standard error says
+/// what is wrong, and the client gets 500.
+fn checked(response: Response) -> Response effects { panic } {
+    if response.status < 200 || response.status > 599 {
+        panic(f"{response.status} is not the status of an answer");
+    };
+    if let Err(InvalidMessage(reason)) = wire.header_lines(response.headers) {
+        panic(reason);
+    };
+    response
+}
+
+fn run_exchanges[effect E](
+    new: Connection,
+    handler: Fn(Exchange) -> () effects { panic, E },
+) -> Result[Int, HttpError]
+    effects { concurrency, net, time, E }
+    capabilities { concurrency, time }
+{
+    let Ok(connection) = try_new_mutex(new) else {
+        return Err(System("the system gives no lock"));
+    };
+    let result = answer_exchanges(connection, handler);
+    // A copy of an `Exchange` can live longer, and the client must not wait for its end.
+    if let Ok(held) = lock(connection) {
+        let mut guard = held;
+        let _ = tls.byte_stream_close(guard.value.wire.stream);
+    };
+    result
+}
+
+fn answer_exchanges[effect E](
+    connection: Mutex[Connection],
+    handler: Fn(Exchange) -> () effects { panic, E },
+) -> Result[Int, HttpError]
+    effects { concurrency, net, time, E }
+    capabilities { concurrency, time }
+{
+    let mut count = 0;
+    loop {
+        let (request, turn) = match lock(connection) {
+            Ok(held) => {
+                let mut guard = held;
+                match guard.value.next()? {
+                    Some(request) => (request, guard.value.turn),
+                    None => {
+                        return Ok(count);
+                    },
+                }
+            },
+            Err(_) => {
+                return Err(no_connection());
+            },
+        };
+        count = count + 1;
+        let exchange = Exchange {request: request, connection: connection, turn: turn};
+        let result = panic.catch(|| -> () {
+            handler(exchange);
+        });
+        let is_open = match lock(connection) {
+            Ok(held) => {
+                let mut guard = held;
+                guard.value.end_request(result.is_err())
+            },
+            Err(_) => false,
+        };
+        if !is_open {
+            return Ok(count);
+        };
+    }
+}
+
+/// Accepts connections and gives each one to `run` in a task of its own.
+fn accept_all[effect E](
+    listener: TcpListener,
+    config: ServerConfig,
+    run: Fn(TcpStream) -> () effects { panic, E },
+) -> Result[(), HttpError]
+    effects { concurrency, net, time, E }
+    capabilities { concurrency, time }
+{
+    if config.connections < 1 {
+        return Err(WrongOrder("a server has at least one connection"));
+    };
+    // Each task has an owner of its own for `run`, until its last moment, also when it
+    // panics. So the number of owners says how many connections are open.
+    let Ok(shared) = try_arc_new(run) else {
+        return Err(System("the system gives no memory"));
+    };
+    let mut result: Result[(), HttpError] = Ok(());
+    let mut failures = 0;
+    while !is_stopped(config) {
+        if arc_strong_count(shared) > config.connections {
+            time.sleep_ms(FULL_WAIT_MS);
+            continue;
+        };
+        match net.tcp_accept(listener, ACCEPT_SLICE_MS) {
+            Ok(stream) => {
+                failures = 0;
+                start_task(stream, shared);
+            },
+            Err(Timeout) => (),
+            Err(ConnectionClosed) => {
+                result = Err(ConnectionClosed());
+                break;
+            },
+            Err(error) => {
+                // For example too many open files. This can end when a connection ends.
+                failures = failures + 1;
+                if failures == 600 {
+                    result = Err(http.from_net(error));
+                    break;
+                };
+                time.sleep_ms(100);
+            },
+        };
+    };
+    let deadline = time.monotonic_ms() + config.stop_ms;
+    while arc_strong_count(shared) > 1 && time.monotonic_ms() < deadline {
+        time.sleep_ms(FULL_WAIT_MS);
+    };
+    result
+}
+
+fn is_stopped(config: ServerConfig) -> Bool effects { concurrency } {
+    match config.stop {
+        Some(stop) => stop.is_stopped(),
+        None => false,
+    }
+}
+
+/// Runs `shared` for a connection in a new task. The connection ends when the system gives
+/// no task.
+fn start_task[effect E](
+    stream: TcpStream,
+    shared: Arc[Fn(TcpStream) -> () effects { panic, E }],
+) -> () effects { concurrency, net, E } capabilities { concurrency } {
+    // A task cannot take a stream with it, so it gets the stream from a channel.
+    let Ok(ends) = try_buffered_channel::[TcpStream](1) else {
+        return;
+    };
+    let (gives, takes) = ends;
+    if send(gives, stream).is_err() {
+        return;
+    };
+    let Ok(mine) = try_arc_clone(shared) else {
+        return;
+    };
+    let _ = try_spawn(|| -> () {
+        if let Ok(run) = arc_get(mine) {
+            if let Ok(own) = recv(takes) {
+                run(own);
+            };
+        };
+    });
+}

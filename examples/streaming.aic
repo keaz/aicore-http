@@ -1,0 +1,85 @@
+//! A body that comes in parts, and an answer that goes out in parts. Neither of them is in
+//! the memory as a whole.
+//!
+//! Run: aic run examples/streaming.aic
+import http;
+import http.client;
+import http.server;
+import std.bytes;
+import std.concurrent;
+import std.io;
+import std.net;
+import std.result;
+import std.string;
+import std.vec;
+
+/// Counts the lines of the body, and sends one line of the answer for each part.
+fn count_lines(exchange: Exchange) -> Result[(), HttpError]
+    effects { concurrency, net, time }
+    capabilities { time }
+{
+    let mut headers = http.new_headers();
+    headers.add("content-type", "text/plain");
+    exchange.start(200, headers, None)?;
+    let mut lines = 0;
+    let mut size = 0;
+    while let Some(part) = exchange.read_part(65536)? {
+        size = size + bytes.byte_len(part);
+        lines = lines + string.split(part.data, "\n").len() - 1;
+        exchange.write(bytes.from_string("."))?;
+    };
+    exchange.write(bytes.from_string(f"\n{lines} lines, {size} bytes\n"))?;
+    exchange.finish()
+}
+
+fn main() -> Int
+    effects { concurrency, io, net, time }
+    capabilities { concurrency, io, net, time }
+{
+    let Ok(listener) = net.tcp_listen("127.0.0.1:0") else {
+        return 1;
+    };
+    let Ok(address) = net.tcp_local_addr(listener) else {
+        return 1;
+    };
+    let Ok(stop) = server.new_stop() else {
+        return 1;
+    };
+    let mut config = server.default_config();
+    config.stop = Some(stop);
+    let Ok(running) = try_spawn(|| -> Bool {
+        server.serve_exchanges(listener, config, |exchange: Exchange| -> () {
+            // The connection ends without the end of the answer when a part gets lost, so
+            // the client knows that something is missing.
+            let _ = count_lines(exchange);
+        }).is_ok()
+    }) else {
+        return 1;
+    };
+    let body = bytes.from_string(string.repeat("one line of text\n", 50000));
+    let request = http.request("POST", "/lines").with_body("text/plain", body);
+    let is_right = match client.connect(f"http://{address}", client.default_config()) {
+        Ok(opened) => {
+            let mut connection = opened;
+            match connection.send(request) {
+                Ok(response) => string.ends_with(
+                    response.text().unwrap_or(""),
+                    "\n50000 lines, 850000 bytes\n",
+                ),
+                Err(_) => false,
+            }
+        },
+        Err(_) => false,
+    };
+    println_str(if is_right {
+        "50000 lines, 850000 bytes"
+    } else {
+        "the answer is wrong"
+    });
+    stop.stop();
+    if join_value(running).unwrap_or(false) && is_right {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,73 @@
+import http;
+import std.bytes;
+import std.option;
+import std.string;
+import std.testing;
+import std.vec;
+
+#[test]
+fn headers_keep_order_and_repeats() -> () effects { panic } {
+    let mut headers = http.new_headers();
+    headers.add("Set-Cookie", "a=1");
+    headers.add("x-one", "1");
+    headers.add("set-cookie", "b=2");
+    testing.assert_eq(headers.len(), 3);
+    testing.assert_eq(headers.get("SET-COOKIE").unwrap_or(""), "a=1");
+    testing.assert_eq(string.join(headers.all("set-cookie"), " "), "a=1 b=2");
+    testing.assert(headers.get("set-cooki").is_none());
+    testing.assert_eq(headers.list()[1].name, "x-one");
+    headers.set("set-cookie", "c=3");
+    testing.assert_eq(string.join(headers.all("set-cookie"), " "), "c=3");
+    headers.remove("X-One");
+    testing.assert_eq(headers.len(), 1);
+}
+
+#[test]
+fn a_request_has_path_and_query() -> () effects { panic } {
+    let request = http.request("GET", "/a%20b?q=x%2By&q=2&empty=&flag&plus=a+b&bad=%zz&%6e=1");
+    testing.assert_eq(request.path, "/a%20b");
+    testing.assert_eq(request.query_value("q").unwrap_or("-"), "x+y");
+    testing.assert_eq(request.query_value("empty").unwrap_or("-"), "");
+    testing.assert_eq(request.query_value("flag").unwrap_or("-"), "");
+    testing.assert_eq(request.query_value("plus").unwrap_or("-"), "a b");
+    testing.assert_eq(request.query_value("n").unwrap_or("-"), "1");
+    testing.assert(request.query_value("bad").is_none());
+    testing.assert(request.query_value("other").is_none());
+    testing.assert_eq(request.query_values().len(), 6);
+    testing.assert_eq(http.request("GET", "/a?b?c").query, "b?c");
+    testing.assert_eq(http.request("GET", "/a").query_values().len(), 0);
+}
+
+#[test]
+fn percent_decode_refuses_what_is_not_complete() -> () effects { panic } {
+    testing.assert_eq(http.percent_decode("a%2Fb%c3%a9").unwrap_or("-"), "a/bé");
+    testing.assert_eq(http.percent_decode("plain+text").unwrap_or("-"), "plain+text");
+    testing.assert_eq(http.percent_decode("%25").unwrap_or("-"), "%");
+    testing.assert(http.percent_decode("%").is_none());
+    testing.assert(http.percent_decode("%4").is_none());
+    testing.assert(http.percent_decode("%g1").is_none());
+    testing.assert(http.percent_decode("%ff").is_none());
+}
+
+#[test]
+fn answers_have_a_type_and_a_body() -> () effects { panic } {
+    let text = http.text(200, "é");
+    testing.assert_eq(text.headers.get("content-type").unwrap_or(""), "text/plain; charset=utf-8");
+    testing.assert_eq(bytes.byte_len(text.body), 2);
+    testing.assert(text.text() == Ok("é"));
+    testing.assert_eq(
+        http.json(201, "{}").headers.get("content-type").unwrap_or(""),
+        "application/json",
+    );
+    testing.assert_eq(http.empty(404).headers.len(), 0);
+    let Ok(raw) = bytes.from_byte_values([0u8, 255u8]) else {
+        testing.fail("bytes");
+        return;
+    };
+    let image = http.data(200, "image/png", raw).with_header("etag", "1").with_header("etag", "2");
+    testing.assert_eq(bytes.byte_len(image.body), 2);
+    testing.assert_eq(image.headers.all("etag").len(), 2);
+    testing.assert(image.text() == Err(InvalidMessage("the body is not UTF-8")));
+    testing.assert_eq(http.reason(404), "Not Found");
+    testing.assert_eq(http.reason(299), "");
+}

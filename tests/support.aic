@@ -1,0 +1,151 @@
+/// What several tests use: a server in a task, and a client that sends plain bytes.
+module tests.support;
+
+import http;
+import http.server;
+import std.bytes;
+import std.concurrent;
+import std.io;
+import std.net;
+import std.result;
+import std.string;
+import std.time;
+import std.vec;
+
+/// A server that runs until `end`.
+pub struct Running {
+    pub address: String,
+    stop: Stop,
+    task: Task[Bool],
+}
+
+impl Running {
+    /// Stops the server. `true` when `serve` returned without an error.
+    pub fn end(self: Running) -> Bool effects { concurrency } {
+        self.stop.stop();
+        join_value(self.task).unwrap_or(false)
+    }
+}
+
+/// Short times, so a test that waits for one is fast.
+pub fn quick_config() -> ServerConfig {
+    let mut config = server.default_config();
+    config.idle_ms = 3000;
+    config.head_ms = 1000;
+    config.body_ms = 1000;
+    config.write_ms = 2000;
+    config.stop_ms = 3000;
+    config
+}
+
+fn listen() -> TcpListener effects { net, panic } capabilities { net } {
+    match net.tcp_listen("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(_) => panic("no listener"),
+    }
+}
+
+/// Runs `serve` in a task.
+pub fn start[effect E](
+    config: ServerConfig,
+    handler: Fn(Request) -> Response effects { panic, E },
+) -> Running effects { concurrency, net, panic, time, E } capabilities { concurrency, net, time } {
+    let listener = listen();
+    let address = net.tcp_local_addr(listener).unwrap_or("");
+    let Ok(stop) = server.new_stop() else {
+        panic("no flag");
+    };
+    let mut own = config;
+    own.stop = Some(stop);
+    let Ok(task) = try_spawn(|| -> Bool {
+        server.serve(listener, own, handler).is_ok()
+    }) else {
+        panic("no task");
+    };
+    Running {address: address, stop: stop, task: task}
+}
+
+/// Runs `serve_exchanges` in a task.
+pub fn start_exchanges[effect E](
+    config: ServerConfig,
+    handler: Fn(Exchange) -> () effects { panic, E },
+) -> Running effects { concurrency, net, panic, time, E } capabilities { concurrency, net, time } {
+    let listener = listen();
+    let address = net.tcp_local_addr(listener).unwrap_or("");
+    let Ok(stop) = server.new_stop() else {
+        panic("no flag");
+    };
+    let mut own = config;
+    own.stop = Some(stop);
+    let Ok(task) = try_spawn(|| -> Bool {
+        server.serve_exchanges(listener, own, handler).is_ok()
+    }) else {
+        panic("no task");
+    };
+    Running {address: address, stop: stop, task: task}
+}
+
+pub fn open(address: String) -> TcpStream effects { net, panic } capabilities { net } {
+    match net.tcp_connect(address, 2000) {
+        Ok(stream) => stream,
+        Err(_) => panic("no connection"),
+    }
+}
+
+/// What the server sends until it ends the connection, or until it is silent for
+/// `wait_ms`.
+pub fn read_all(stream: TcpStream, wait_ms: Int) -> String effects { net } {
+    let mut out = "";
+    loop {
+        match net.tcp_recv(stream, 65536, wait_ms) {
+            Ok(part) => {
+                out = f"{out}{part.data}";
+            },
+            Err(_) => {
+                return out;
+            },
+        };
+    }
+}
+
+/// Sends the parts with a pause between them, ends the own side, and returns all answers.
+pub fn talk_slowly(address: String, parts: Vec[String], pause_ms: Int) -> String
+    effects { net, panic, time }
+    capabilities { net, time }
+{
+    let stream = open(address);
+    let _ = net.tcp_set_nodelay(stream, true);
+    for part in parts {
+        let _ = net.tcp_send(stream, bytes.from_string(part));
+        time.sleep_ms(pause_ms);
+    };
+    let _ = net.tcp_shutdown_write(stream);
+    read_all(stream, 5000)
+}
+
+pub fn talk(address: String, text: String) -> String
+    effects { net, panic, time }
+    capabilities { net, time }
+{
+    talk_slowly(address, [text], 0)
+}
+
+/// The statuses of all answers in a text.
+pub fn statuses(text: String) -> String {
+    let mut out: Vec[String] = vec.new_vec();
+    let mut parts = string.split(text, "HTTP/1.1 ");
+    for part in parts {
+        if part.len() >= 3 {
+            out = vec.push(out, bytes.byte_substring(part, 0, 3));
+        };
+    };
+    string.join(out, " ")
+}
+
+/// The text after the first empty line.
+pub fn body_of(text: String) -> String {
+    match string.index_of(text, "\r\n\r\n") {
+        Some(end) => bytes.byte_substring(text, end + 4, text.len()),
+        None => "",
+    }
+}
