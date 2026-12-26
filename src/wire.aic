@@ -795,7 +795,8 @@ fn is_token_text(text: String) -> Bool {
     !text.is_empty()
 }
 
-/// The lines of the headers for a message to send. An error when a name or a value would
+/// The lines of the headers for a message to send. Every header of a program goes through
+/// this function: of a request, of a complete answer, and of an answer in parts. An error when a name or a value would
 /// not arrive as one header, or when it says something about the length of the body.
 pub(crate) fn header_lines(headers: Headers) -> Result[String, HttpError] {
     let mut out = "";

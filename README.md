@@ -49,7 +49,7 @@ let second = connection.send(http.request("POST", "/data").with_body("text/plain
 
 ## The server
 
-There are three ways to use it. All of them have a form for TLS.
+There are three ways to use it. For TLS there are `server.serve_tls` and `server.serve_exchanges_tls`.
 
 | Function | The handler |
 |---|---|
@@ -86,7 +86,7 @@ A connection needs a thread and about 40 KiB of memory.
 
 Two programs must not read one request in two ways. So the server answers with 400 and ends the connection for: `content-length` together with `transfer-encoding`, two `content-length`, a length that is not only digits, a line feed without a carriage return, a control character in a header, a blank before the colon, a header that goes on in the next line, a request without exactly one `host`, and a chunk that does not have its size. `transfer-encoding` can only be `chunked`; everything else gives 501.
 
-A program cannot send such a message either. A header with a line feed is an error, or a panic of the handler with `serve`, and `content-length` and `transfer-encoding` come from the package.
+A program cannot send such a message either. One function writes all headers: of an answer, of an answer in parts, and of a request of the client. It refuses a name with a character that is not allowed, and a value with a carriage return, a line feed, a zero byte or another control character. So a value from a request can never add a header or a second message. With `serve`, such a header is a panic of the handler, and the client gets 500. `content-length` and `transfer-encoding` come from the package only, and a request has at most one `host`. The package sends no trailers.
 
 ## The client
 

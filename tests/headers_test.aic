@@ -1,0 +1,255 @@
+//! No header of a program becomes two, in every way that a header can take.
+import http;
+import http.client;
+import http.server;
+import http.wire;
+import std.bytes;
+import std.concurrent;
+import std.net;
+import std.option;
+import std.result;
+import std.string;
+import std.testing;
+import std.vec;
+import tests.support;
+
+const REFUSED: String = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+/// Headers that nobody may send. A reader could see more than one header, a second
+/// message, or a wrong length.
+fn wrong_headers() -> Vec[(String, String)] {
+    [
+        ("x", "a\r\ninjected: 1"),
+        ("x", "a\ninjected: 1"),
+        ("x", "a\rinjected: 1"),
+        ("x", "a\r\n\r\nHTTP/1.1 200 OK\r\ninjected: 1\r\n\r\n"),
+        ("x", "\r\n"),
+        ("x", "a\n"),
+        ("x", "a\0injected"),
+        ("x", "a\u{7f}injected"),
+        ("injected: 1\r\nx", "a"),
+        ("injected\n", "a"),
+        ("injected\r", "a"),
+        ("injected\0", "a"),
+        ("injected ", "a"),
+        (" injected", "a"),
+        ("injected:", "a"),
+        ("injected x", "a"),
+        ("injected\u{e9}", "a"),
+        ("", "injected"),
+        ("content-length", "50"),
+        ("Content-Length", "0"),
+        ("transfer-encoding", "chunked"),
+        ("Transfer-Encoding", "identity"),
+    ]
+}
+
+fn headers_with(pair: (String, String)) -> Headers {
+    let mut headers = http.new_headers();
+    headers.add("before", "1");
+    headers.add(pair.0, pair.1);
+    headers
+}
+
+fn number(request: Request) -> Int {
+    string.parse_int(request.query_value("n").unwrap_or("")).unwrap_or(0)
+}
+
+fn get(path: String, n: Int) -> String {
+    f"GET {path}?n={n} HTTP/1.1\r\nhost: h\r\n\r\n"
+}
+
+#[test]
+fn only_these_characters_are_allowed() -> () effects { panic } {
+    let digits = "0123456789abcdef";
+    let signs = "!#$%&'*+-.^_`|~";
+    for code in 0..128 {
+        let high = bytes.byte_substring(digits, code / 16, code / 16 + 1);
+        let low = bytes.byte_substring(digits, code % 16, code % 16 + 1);
+        let char = http.percent_decode(f"%{high}{low}").unwrap_or("?");
+        let is_letter = code >= 48 && code <= 57
+            || code >= 65 && code <= 90
+            || code >= 97 && code <= 122;
+        let name = wire.header_lines(headers_with((f"a{char}b", "1")));
+        testing.assert_msg(
+            name.is_ok() == (is_letter || string.contains(signs, char)),
+            f"{code} in a name",
+        );
+        let value = wire.header_lines(headers_with(("a", f"b{char}c")));
+        testing.assert_msg(
+            value.is_ok() == (code == 9 || code >= 32 && code < 127),
+            f"{code} in a value",
+        );
+    };
+}
+
+fn wrong_answer(request: Request) -> Response {
+    let pair = wrong_headers()[number(request)];
+    let mut answer = http.text(200, "injected");
+    if request.path == "/type" {
+        return http.data(200, pair.1, bytes.empty());
+    };
+    if request.path == "/cookie" {
+        return answer.with_header("set-cookie", "a=1").with_header("set-cookie", pair.1);
+    };
+    answer.headers = headers_with(pair);
+    answer
+}
+
+#[test]
+fn an_answer_of_a_handler_has_no_wrong_header() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), wrong_answer);
+    for i in 0..wrong_headers().len() {
+        let answer = support.talk(running.address, get("/", i));
+        testing.assert_eq_msg(answer, REFUSED, f"header {i}");
+    };
+    // The first eight have a wrong value.
+    for i in 0..8 {
+        testing.assert_eq(support.talk(running.address, get("/type", i)), REFUSED);
+        testing.assert_eq(support.talk(running.address, get("/cookie", i)), REFUSED);
+    };
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_connection_of_the_program_has_no_wrong_header() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let Ok(listener) = net.tcp_listen("127.0.0.1:0") else {
+        testing.fail("no listener");
+        return;
+    };
+    let address = net.tcp_local_addr(listener).unwrap_or("");
+    let Ok(task) = try_spawn(|| -> () {
+        if let Ok(stream) = net.tcp_accept(listener, 2000) {
+            let _ = server.serve_connection(stream, support.quick_config(), wrong_answer);
+        };
+    }) else {
+        testing.fail("no task");
+        return;
+    };
+    testing.assert_eq(support.talk(address, get("/", 0)), REFUSED);
+    let _ = join_value(task);
+}
+
+fn is_refused[T](result: Result[T, HttpError]) -> Bool {
+    match result {
+        Err(InvalidMessage(_)) => true,
+        _ => false,
+    }
+}
+
+/// Tries a wrong header in each way, and answers without it.
+fn try_all(exchange: Exchange) -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let headers = headers_with(wrong_headers()[number(exchange.request)]);
+    let mut answer = http.text(200, "injected");
+    answer.headers = headers;
+    let all = is_refused(exchange.send(answer))
+        && is_refused(exchange.start(200, headers, None))
+        && is_refused(exchange.start(200, headers, Some(2)));
+    let body = if all {
+        "ok"
+    } else {
+        "no"
+    };
+    if exchange.request.path == "/whole" {
+        testing.assert(exchange.send(http.text(200, body)).is_ok());
+        return;
+    };
+    testing.assert(exchange.start(200, http.new_headers(), None).is_ok());
+    testing.assert(exchange.write(bytes.from_string(body)).is_ok());
+    testing.assert(exchange.finish().is_ok());
+}
+
+#[test]
+fn an_answer_in_parts_has_no_wrong_header() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start_exchanges(support.quick_config(), try_all);
+    for i in 0..wrong_headers().len() {
+        testing.assert_eq_msg(
+            support.talk(running.address, get("/whole", i)),
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 2\r\n\r\nok",
+            f"header {i}",
+        );
+        testing.assert_eq_msg(
+            support.talk(running.address, get("/parts", i)),
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            f"header {i}",
+        );
+    };
+    testing.assert(running.end());
+}
+
+#[test]
+fn a_request_of_a_client_has_no_wrong_header() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let Ok(listener) = net.tcp_listen("127.0.0.1:0") else {
+        testing.fail("no listener");
+        return;
+    };
+    let address = net.tcp_local_addr(listener).unwrap_or("");
+    let Ok(server) = try_spawn(|| -> String {
+        let Ok(stream) = net.tcp_accept(listener, 2000) else {
+            return "no client";
+        };
+        let got = net.tcp_recv(stream, 65536, 5000);
+        let _ = net.tcp_send(stream, bytes.from_string("HTTP/1.1 204 No Content\r\n\r\n"));
+        match got {
+            Ok(data) => data.data,
+            Err(_) => "nothing",
+        }
+    }) else {
+        testing.fail("no task");
+        return;
+    };
+    let Ok(opened) = client.connect(f"http://{address}", client.default_config()) else {
+        testing.fail("no connection");
+        return;
+    };
+    let mut connection = opened;
+    for pair in wrong_headers() {
+        let mut request = http.request("GET", "/");
+        request.headers = headers_with(pair);
+        testing.assert_msg(is_refused(connection.send(request)), pair.0);
+        let typed = http.request("POST", "/").with_body(pair.1, bytes.empty());
+        if pair.0 == "x" {
+            testing.assert(is_refused(connection.send(typed)));
+        };
+    };
+    testing.assert(connection.send(http.request("GET", "/right")).is_ok());
+    // The server got nothing of the wrong requests.
+    testing.assert_eq(
+        join_value(server).unwrap_or("?"),
+        f"GET /right HTTP/1.1\r\nhost: {address}\r\n\r\n",
+    );
+}
+
+#[test]
+fn a_trailer_follows_the_rules_of_a_header() -> ()
+    effects { concurrency, net, panic, time }
+    capabilities { concurrency, net, time }
+{
+    let running = support.start(support.quick_config(), |request: Request| -> Response {
+        http.text(200, f"{request.headers.len()} {request.headers.get("x").unwrap_or("-")}")
+    });
+    let head = "POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n0\r\n";
+    // A trailer does not become a header of the request.
+    let good = support.talk(running.address, f"{head}x: 1\r\ncontent-length: 9\r\n\r\n");
+    testing.assert_eq(support.body_of(good), "2 -");
+    for bad in ["x : 1", " x: 1", "x: a\nb: c", "x: a\rb: c", "x: a\0", "x", ": 1", "x y: 1"] {
+        let answer = support.talk(running.address, f"{head}{bad}\r\n\r\n");
+        testing.assert_eq_msg(support.statuses(answer), "400", bad);
+    };
+    testing.assert(running.end());
+}

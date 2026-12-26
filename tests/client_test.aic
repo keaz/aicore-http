@@ -227,6 +227,7 @@ fn a_request_that_could_become_two_is_not_sent() -> ()
         get.with_header("", "a"),
         get.with_header("content-length", "5"),
         get.with_header("Transfer-Encoding", "chunked"),
+        get.with_header("host", "a").with_header("Host", "b"),
     ] {
         let is_refused = match connection.send(bad) {
             Err(InvalidMessage(_)) => true,

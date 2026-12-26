@@ -13,6 +13,7 @@ import std.result;
 import std.string;
 import std.time;
 import std.tls;
+import std.vec;
 
 /// The limits of a client. All times are in milliseconds.
 pub struct ClientConfig {
@@ -241,6 +242,10 @@ impl Client {
         };
         let line = wire.request_line(request)?;
         let lines = wire.header_lines(request.headers)?;
+        // Two programs could take a different one for the right host.
+        if request.headers.all("host").len() > 1 {
+            return Err(InvalidMessage("a request has one header 'host'"));
+        };
         let host = if request.headers.get("host").is_some() {
             ""
         } else {
