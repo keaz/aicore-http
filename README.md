@@ -94,6 +94,7 @@ A program cannot send such a message either. A header with a line feed is an err
 - `Client.is_open` says whether another request is possible.
 - `client.get` and `client.get_tls` open a connection for one request.
 - With TLS the certificate has to be valid for the host in the address.
+- A URL has the form `http://host:port/path?query`. The port, the path and the query can be absent. The client refuses a URL with a user name (`user@host`), with a host that has other characters than letters, digits, `.`, `-` and `_`, and with a character that has to be percent-encoded. An address of IPv6 is in brackets: `http://[::1]:8080/`.
 
 ## What it does not do
 

@@ -13,7 +13,6 @@ import std.result;
 import std.string;
 import std.time;
 import std.tls;
-import std.url;
 
 /// The limits of a client. All times are in milliseconds.
 pub struct ClientConfig {
@@ -47,44 +46,121 @@ pub struct Client {
 }
 
 /// The parts of a URL that a client needs.
-struct Place {
-    address: String,
-    host: String,
-    target: String,
+pub(crate) struct Place {
+    /// A host and a port for `net.tcp_connect`.
+    pub(crate) address: String,
+    /// The value of the header `host`.
+    pub(crate) host: String,
+    /// The path and the query.
+    pub(crate) target: String,
 }
 
-fn place(text: String, scheme: String) -> Result[Place, HttpError] {
-    let Ok(view) = url.parse(text) else {
-        return Err(InvalidMessage(f"'{text}' is not a URL"));
+/// Reads a URL that begins with `scheme`, which is `http` or `https`. It refuses a URL
+/// that another program could read with a different host, for example one with `@`.
+pub(crate) fn place(text: String, scheme: String) -> Result[Place, HttpError] {
+    let start = f"{scheme}://";
+    let size = text.len();
+    let begin = start.len();
+    if size < begin || string.to_lower(bytes.byte_substring(text, 0, begin)) != start {
+        return Err(InvalidMessage(f"the URL does not begin with '{start}'"));
     };
-    if string.to_lower(view.scheme) != scheme {
-        return Err(InvalidMessage(f"the URL does not begin with '{scheme}://'"));
+    let data = bytes.from_string(text);
+    let mut host_end = size;
+    let mut end = size;
+    for i in begin..size {
+        let code = data[i] as Int;
+        if code <= 32 || code >= 127 {
+            return Err(InvalidMessage("the URL has a character that has to be encoded"));
+        };
+        // `/`, `?` and `#`.
+        if host_end == size && (code == 47 || code == 63 || code == 35) {
+            host_end = i;
+        };
+        if end == size && code == 35 {
+            end = i;
+        };
     };
-    let Ok(address) = url.net_addr(view) else {
-        return Err(InvalidMessage(f"'{text}' has no host"));
-    };
-    let host = if string.contains(view.host, ":") && !string.starts_with(view.host, "[") {
-        f"[{view.host}]"
+    let (host, port) = host_and_port(bytes.byte_substring(text, begin, host_end))?;
+    let target = bytes.byte_substring(text, host_end, end);
+    let default_port = if scheme == "https" {
+        443
     } else {
-        view.host
-    };
-    let path = if view.path.is_empty() {
-        "/"
-    } else {
-        view.path
+        80
     };
     Ok(Place {
-        address: address,
-        host: match view.port {
-            Some(port) => f"{host}:{port}",
+        address: f"{host}:{port.unwrap_or(default_port)}",
+        host: match port {
+            Some(number) => f"{host}:{number}",
             None => host,
         },
-        target: if view.query.is_empty() {
-            path
+        target: if string.starts_with(target, "/") {
+            target
         } else {
-            f"{path}?{view.query}"
+            f"/{target}"
         },
     })
+}
+
+/// Splits `host`, `host:port`, `[address]` and `[address]:port`. The brackets stay.
+fn host_and_port(text: String) -> Result[(String, Option[Int]), HttpError] {
+    let data = bytes.from_string(text);
+    let size = text.len();
+    let has_brackets = string.starts_with(text, "[");
+    let mut end = if has_brackets {
+        1
+    } else {
+        0
+    };
+    while end < size && is_host_byte(data[end] as Int, has_brackets) {
+        end = end + 1;
+    };
+    if has_brackets {
+        if end == 1 || end == size || data[end] != 93u8 {
+            return Err(InvalidMessage("the host of the URL is not valid"));
+        };
+        end = end + 1;
+    };
+    if end == 0 {
+        return Err(InvalidMessage("the URL has no host"));
+    };
+    let host = bytes.byte_substring(text, 0, end);
+    if end == size {
+        return Ok((host, None));
+    };
+    if data[end] != 58u8 {
+        return Err(InvalidMessage("the host of the URL is not valid"));
+    };
+    // `http://host:/` is a URL without a port.
+    if end + 1 == size {
+        return Ok((host, None));
+    };
+    let mut port = 0;
+    for i in end + 1..size {
+        let digit = data[i] as Int - 48;
+        if digit < 0 || digit > 9 || port > 65535 {
+            return Err(InvalidMessage("the port of the URL is not valid"));
+        };
+        port = port * 10 + digit;
+    };
+    if port < 1 || port > 65535 {
+        return Err(InvalidMessage("the port of the URL is not valid"));
+    };
+    Ok((host, Some(port)))
+}
+
+/// Letters, digits, `.`, `-` and `_`, or the characters of an address of IPv6.
+fn is_host_byte(code: Int, is_address: Bool) -> Bool {
+    let small = if code >= 65 && code <= 90 {
+        code + 32
+    } else {
+        code
+    };
+    let is_digit = code >= 48 && code <= 57;
+    if is_address {
+        is_digit || small >= 97 && small <= 102 || code == 58 || code == 46
+    } else {
+        is_digit || small >= 97 && small <= 122 || code == 45 || code == 46 || code == 95
+    }
 }
 
 /// Connects to the host of a URL that begins with `http://`. The path of the URL has no
