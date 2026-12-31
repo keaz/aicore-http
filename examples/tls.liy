@@ -2,7 +2,7 @@
 //!
 //!     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
 //!         -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout key.pem -out cert.pem
-//!     CERT=cert.pem KEY=key.pem aic run examples/tls.aic
+//!     CERT=cert.pem KEY=key.pem aic run examples/tls.liy
 import http;
 import http.client;
 import http.server;

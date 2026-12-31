@@ -1,7 +1,7 @@
 //! A body that comes in parts, and an answer that goes out in parts. Neither of them is in
 //! the memory as a whole.
 //!
-//! Run: aic run examples/streaming.aic
+//! Run: aic run examples/streaming.liy
 import http;
 import http.client;
 import http.server;

@@ -1,6 +1,6 @@
-# HTTP/1.1 for AICore
+# HTTP/1.1 for Liyana
 
-Messages, a client and a server for HTTP/1.1, with and without TLS. This is a package for the programming language [AICore](https://github.com/keaz/aicore).
+Messages, a client and a server for HTTP/1.1, with and without TLS. This is a package for the programming language [Liyana](https://github.com/keaz/aicore).
 
 **Status:** before version 1.0, a new minor version can change the public functions.
 
@@ -13,7 +13,7 @@ http = { git = "https://github.com/keaz/aicore-http", tag = "v0.1.0" }
 
 A server answers each request with a function:
 
-```aic
+```liyana
 import http;
 import http.server;
 import std.net;
@@ -33,7 +33,7 @@ fn main() -> Int effects { concurrency, net, time } capabilities { concurrency, 
 
 A client sends one request, or many over one connection:
 
-```aic
+```liyana
 let response = client.get("http://127.0.0.1:8080/hello?name=Ann", client.default_config())?;
 
 let mut connection = client.connect("http://127.0.0.1:8080", client.default_config())?;
@@ -43,9 +43,9 @@ let second = connection.send(http.request("POST", "/data").with_body("text/plain
 
 | Example | Shows |
 |---|---|
-| [`examples/hello.aic`](examples/hello.aic) | a server and a client, a query, two headers with one name |
-| [`examples/streaming.aic`](examples/streaming.aic) | a body and an answer that are never in the memory as a whole |
-| [`examples/tls.aic`](examples/tls.aic) | a server and a client with TLS |
+| [`examples/hello.liy`](examples/hello.liy) | a server and a client, a query, two headers with one name |
+| [`examples/streaming.liy`](examples/streaming.liy) | a body and an answer that are never in the memory as a whole |
+| [`examples/tls.liy`](examples/tls.liy) | a server and a client with TLS |
 
 ## The server
 
@@ -105,7 +105,7 @@ A program cannot send such a message either. One function writes all headers: of
 
 ## Rules
 
-- The package is written in AICore. It has no intrinsic function and no C code.
+- The package is written in Liyana. It has no intrinsic function and no C code.
 - It has tests and examples. `./ci.sh` runs all checks. It needs `openssl` for a certificate.
 - When it needs something that only the compiler or `std` can give, the general feature gets an issue in the compiler repository.
 

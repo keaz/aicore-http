@@ -167,7 +167,7 @@ fn is_host_byte(code: Int, is_address: Bool) -> Bool {
 /// Connects to the host of a URL that begins with `http://`. The path of the URL has no
 /// meaning here.
 ///
-/// ```aic
+/// ```liyana
 /// let mut connection = client.connect("http://127.0.0.1:8080", client.default_config())?;
 /// let answer = connection.send(http.request("GET", "/health"))?;
 /// ```

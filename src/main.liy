@@ -85,7 +85,7 @@ pub struct Header {
 /// The headers of a message in their order. A name can come more than once, and the
 /// case of a name does not matter.
 ///
-/// ```aic
+/// ```liyana
 /// let mut headers = http.new_headers();
 /// headers.add("set-cookie", "a=1");
 /// headers.add("set-cookie", "b=2");

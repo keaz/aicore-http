@@ -1,6 +1,6 @@
 //! A server and a client in one program.
 //!
-//! Run: aic run examples/hello.aic
+//! Run: aic run examples/hello.liy
 import http;
 import http.client;
 import http.server;

@@ -608,7 +608,7 @@ impl Exchange {
 /// any more. When the handler panics, the client gets the status 500, and the server
 /// goes on.
 ///
-/// ```aic
+/// ```liyana
 /// let listener = net.tcp_listen("127.0.0.1:8080")?;
 /// server.serve(listener, server.default_config(), |request: Request| -> Response {
 ///     http.text(200, f"hello {request.path}")
