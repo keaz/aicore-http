@@ -222,7 +222,7 @@ impl Wire {
         if i == line.from || i == line.to || data[i] != 32u8 {
             return Err(InvalidMessage("the method is not valid"));
         };
-        let method = bytes.byte_substring(data.data, line.from, i);
+        let method_end = i;
         let start = i + 1;
         i = start;
         while i < line.to && data[i] > 32u8 && data[i] < 127u8 && data[i] != 35u8 {
@@ -231,6 +231,9 @@ impl Wire {
         if i == start || i == line.to || data[i] != 32u8 {
             return Err(InvalidMessage("the target is not valid"));
         };
+        // Cut the texts only here. Each cut gives the compiler more cases to follow, and with a
+        // cut before the second loop it does not prove the last `data[i]`.
+        let method = bytes.byte_substring(data.data, line.from, method_end);
         let target = bytes.byte_substring(data.data, start, i);
         let is_http_1_0 = is_old(bytes.byte_substring(data.data, i + 1, line.to))?;
         let mut fields = self.fields(deadline)?;
